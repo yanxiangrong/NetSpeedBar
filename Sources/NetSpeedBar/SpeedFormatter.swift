@@ -3,10 +3,10 @@ import Foundation
 enum SpeedFormatter {
 
     static func formatSpeed(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond < 1024 {
-            return String(format: "%d B/s", Int(bytesPerSecond))
-        }
         let kb = bytesPerSecond / 1024
+        if kb < 1 {
+            return String(format: "%.1f KB/s", kb)
+        }
         if kb < 100 {
             return String(format: "%.1f KB/s", kb)
         }
@@ -49,10 +49,10 @@ enum SpeedFormatter {
     private static let unitWidth = 4
 
     private static func formatSpeedComponents(_ bytesPerSecond: Double) -> (number: String, unit: String) {
-        if bytesPerSecond < 1024 {
-            return (String(format: "%d", Int(bytesPerSecond)), "B/s")
-        }
         let kb = bytesPerSecond / 1024
+        if kb < 1 {
+            return (String(format: "%.1f", kb), "KB/s")
+        }
         if kb < 100 {
             return (String(format: "%.1f", kb), "KB/s")
         }
