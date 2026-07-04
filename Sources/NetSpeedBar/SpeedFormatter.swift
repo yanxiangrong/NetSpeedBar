@@ -70,7 +70,7 @@ enum SpeedFormatter {
         return (String(format: "%.1f", gb), "GB/s")
     }
 
-    static func formatSpeedPadded(_ bytesPerSecond: Double) -> String {
+    static func paddedSpeedComponents(_ bytesPerSecond: Double) -> (number: String, unit: String) {
         let (num, unit) = formatSpeedComponents(bytesPerSecond)
         let paddedNum = num.count < numberWidth
             ? String(repeating: " ", count: numberWidth - num.count) + num
@@ -78,6 +78,6 @@ enum SpeedFormatter {
         let paddedUnit = unit.count < unitWidth
             ? String(repeating: " ", count: unitWidth - unit.count) + unit
             : unit
-        return "\(paddedNum) \(paddedUnit)"
+        return (paddedNum, paddedUnit)
     }
 }

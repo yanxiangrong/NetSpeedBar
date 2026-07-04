@@ -22,7 +22,7 @@ struct NetworkSnapshot {
 
 final class NetworkMonitor {
 
-    static let displayPrefixes = ["en", "bridge", "utun", "ppp", "ipsec"]
+    static let displayPrefixes = ["en", "ppp"]
 
     static func snapshot() -> NetworkSnapshot {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
