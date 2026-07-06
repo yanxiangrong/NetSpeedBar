@@ -12,8 +12,9 @@ final class NetworkSettingsView: NSView {
     private var layoutSegment: NSSegmentedControl!
     private var fontPopup: NSPopUpButton!
     private var sizePopup: NSPopUpButton!
-    private var gapSlider: NSSlider!
-    private var gapValueLabel: NSTextField!
+    private var decimalsPopup: NSPopUpButton!
+    private var intDigitsPopup: NSPopUpButton!
+    private var unitSizePopup: NSPopUpButton!
     private var intervalPopup: NSPopUpButton!
     private var previewLabel: NSTextField!
 
@@ -56,7 +57,7 @@ final class NetworkSettingsView: NSView {
         ])
 
         // Symbol Style
-        let symbolRow = makeRow("Symbol Style:")
+        let symbolRow = makeRow(L("Symbol Style:"))
         symbolPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         symbolPopup.addItems(withTitles: ["Arrow (↑↓)", "Hollow Dot (○)", "Solid Dot (●)", "Custom", "None"])
         symbolPopup.target = self
@@ -68,12 +69,12 @@ final class NetworkSettingsView: NSView {
         let customRow = NSStackView()
         customRow.orientation = .horizontal
         customRow.spacing = 8
-        customLabel = makeLabel("Up:")
+        customLabel = makeLabel(L("Up:"))
         customUpField = NSTextField(frame: NSRect(x: 0, y: 0, width: 40, height: 22))
         customUpField.placeholderString = "↑"
         customUpField.target = self
         customUpField.action = #selector(customSymbolChanged)
-        let downLabel = makeLabel("Down:")
+        let downLabel = makeLabel(L("Down:"))
         customDownField = NSTextField(frame: NSRect(x: 0, y: 0, width: 40, height: 22))
         customDownField.placeholderString = "↓"
         customDownField.target = self
@@ -90,11 +91,11 @@ final class NetworkSettingsView: NSView {
         stack.addArrangedSubview(customRow)
 
         // Blink
-        blinkCheckbox = NSButton(checkboxWithTitle: "Blink when active", target: self, action: #selector(blinkChanged))
+        blinkCheckbox = NSButton(checkboxWithTitle: L("Blink when active"), target: self, action: #selector(blinkChanged))
         stack.addArrangedSubview(blinkCheckbox)
 
-        let blinkSpeedRow = makeRow("Blink Speed:")
-        blinkSpeedLabel = blinkSpeedRow.arrangedSubviews.first as? NSTextField ?? makeLabel("Blink Speed:")
+        let blinkSpeedRow = makeRow(L("Blink Speed:"))
+        blinkSpeedLabel = blinkSpeedRow.arrangedSubviews.first as? NSTextField ?? makeLabel(L("Blink Speed:"))
         blinkSpeedPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         blinkSpeedPopup.addItems(withTitles: ["1× (fastest)", "1/2×", "1/3×", "1/4×", "1/5×"])
         blinkSpeedPopup.target = self
@@ -103,13 +104,13 @@ final class NetworkSettingsView: NSView {
         stack.addArrangedSubview(blinkSpeedRow)
 
         // Layout
-        let layoutRow = makeRow("Layout:")
-        layoutSegment = NSSegmentedControl(labels: ["Vertical", "Horizontal"], trackingMode: .selectOne, target: self, action: #selector(layoutChanged))
+        let layoutRow = makeRow(L("Layout:"))
+        layoutSegment = NSSegmentedControl(labels: [L("Vertical"), L("Horizontal")], trackingMode: .selectOne, target: self, action: #selector(layoutChanged))
         layoutRow.addArrangedSubview(layoutSegment)
         stack.addArrangedSubview(layoutRow)
 
         // Font
-        let fontRow = makeRow("Font:")
+        let fontRow = makeRow(L("Font:"))
         fontPopup = NSPopUpButton(frame: .zero, pullsDown: false)
 
         availableFonts = []
@@ -135,33 +136,38 @@ final class NetworkSettingsView: NSView {
         fontPopup.action = #selector(fontChanged)
         fontRow.addArrangedSubview(fontPopup)
 
-        let sizeLabel = makeLabel("Size:")
+        let sizeLabel = makeLabel(L("Size:"))
         fontRow.addArrangedSubview(sizeLabel)
         sizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for size in [7, 8, 9, 10, 11, 12] {
-            sizePopup.addItem(withTitle: "\(size)")
-        }
+        for size in Settings.fontSizeOptions { sizePopup.addItem(withTitle: "\(size)") }
         sizePopup.target = self
         sizePopup.action = #selector(sizeChanged)
         fontRow.addArrangedSubview(sizePopup)
         stack.addArrangedSubview(fontRow)
 
-        // Component Gap
-        let gapRow = makeRow("Gap:")
-        gapSlider = NSSlider(value: 4, minValue: 0, maxValue: 12, target: self, action: #selector(gapChanged))
-        gapSlider.numberOfTickMarks = 13
-        gapSlider.allowsTickMarkValuesOnly = true
-        gapSlider.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            gapSlider.widthAnchor.constraint(equalToConstant: 140),
-        ])
-        gapValueLabel = makeLabel("4 px")
-        gapRow.addArrangedSubview(gapSlider)
-        gapRow.addArrangedSubview(gapValueLabel)
-        stack.addArrangedSubview(gapRow)
+        let precisionRow = makeRow(L("Decimals:"))
+        decimalsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for d in Settings.decimalsOptions { decimalsPopup.addItem(withTitle: decimalsOptionLabel(d)) }
+        decimalsPopup.target = self
+        decimalsPopup.action = #selector(decimalsChanged)
+        precisionRow.addArrangedSubview(decimalsPopup)
+        precisionRow.addArrangedSubview(makeLabel(L("Int Digits:")))
+        intDigitsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for n in Settings.intDigitsOptions { intDigitsPopup.addItem(withTitle: "\(n)") }
+        intDigitsPopup.target = self
+        intDigitsPopup.action = #selector(intDigitsChanged)
+        precisionRow.addArrangedSubview(intDigitsPopup)
+        precisionRow.addArrangedSubview(makeLabel(L("Unit Size:")))
+        unitSizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        unitSizePopup.addItem(withTitle: L("Same"))
+        for size in Settings.fontSizeOptions { unitSizePopup.addItem(withTitle: "\(size)") }
+        unitSizePopup.target = self
+        unitSizePopup.action = #selector(unitSizeChanged)
+        precisionRow.addArrangedSubview(unitSizePopup)
+        stack.addArrangedSubview(precisionRow)
 
         // Update Interval
-        let intervalRow = makeRow("Update Interval:")
+        let intervalRow = makeRow(L("Update Interval:"))
         intervalPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         for interval in Self.intervalOptions {
             intervalPopup.addItem(withTitle: interval.label)
@@ -192,7 +198,7 @@ final class NetworkSettingsView: NSView {
         stack.addArrangedSubview(previewBox)
 
         // Restore Defaults
-        let restoreButton = NSButton(title: "Restore Defaults", target: self, action: #selector(restoreDefaults))
+        let restoreButton = NSButton(title: L("Restore Defaults"), target: self, action: #selector(restoreDefaults))
         restoreButton.bezelStyle = .rounded
         stack.addArrangedSubview(restoreButton)
     }
@@ -224,7 +230,7 @@ final class NetworkSettingsView: NSView {
         blinkCheckbox.state = s.blinkEnabled ? .on : .off
         blinkSpeedPopup.selectItem(at: max(0, s.blinkSpeed - 1))
         updateBlinkSpeedEnabled()
-        layoutSegment.selectedSegment = s.layoutStyle.rawValue
+        layoutSegment.selectedSegment = s.networkLayoutStyle.rawValue
 
         if let name = s.fontName, let idx = availableFonts.firstIndex(of: name) {
             fontPopup.selectItem(at: idx + 1)
@@ -232,11 +238,16 @@ final class NetworkSettingsView: NSView {
             fontPopup.selectItem(at: 0)
         }
 
-        let sizeIdx = [7, 8, 9, 10, 11, 12].firstIndex(of: Int(s.fontSize)) ?? 2
+        let sizeIdx = Settings.fontSizeOptions.firstIndex(of: Int(s.fontSize)) ?? 2
         sizePopup.selectItem(at: sizeIdx)
 
-        gapSlider.doubleValue = Double(s.componentGap)
-        gapValueLabel.stringValue = "\(Int(s.componentGap)) px"
+        decimalsPopup.selectItem(at: Settings.decimalsOptions.firstIndex(of: s.networkDecimals) ?? 1)
+        intDigitsPopup.selectItem(at: Settings.intDigitsOptions.firstIndex(of: s.networkIntDigits) ?? 0)
+        if s.networkUnitFontSize > 0, let ui = Settings.fontSizeOptions.firstIndex(of: Int(s.networkUnitFontSize)) {
+            unitSizePopup.selectItem(at: ui + 1)
+        } else {
+            unitSizePopup.selectItem(at: 0)
+        }
 
         let intervalIdx = Self.intervalOptions.firstIndex(where: { $0.value == s.updateInterval }) ?? 5
         intervalPopup.selectItem(at: intervalIdx)
@@ -261,7 +272,7 @@ final class NetworkSettingsView: NSView {
         let downPrefix = syms.down.isEmpty ? "" : "\(syms.down) "
 
         let text: String
-        if s.layoutStyle == .horizontal {
+        if s.networkLayoutStyle == .horizontal {
             text = "\(upPrefix)1.2 KB/s  \(downPrefix)3.4 MB/s"
         } else {
             text = "\(upPrefix)1.2 KB/s\n\(downPrefix)3.4 MB/s"
@@ -301,7 +312,7 @@ final class NetworkSettingsView: NSView {
     }
 
     @objc private func layoutChanged() {
-        Settings.shared.layoutStyle = LayoutStyle(rawValue: layoutSegment.selectedSegment) ?? .vertical
+        Settings.shared.networkLayoutStyle = LayoutStyle(rawValue: layoutSegment.selectedSegment) ?? .vertical
         updatePreview()
     }
 
@@ -316,20 +327,28 @@ final class NetworkSettingsView: NSView {
     }
 
     @objc private func sizeChanged() {
-        let sizes: [CGFloat] = [7, 8, 9, 10, 11, 12]
-        Settings.shared.fontSize = sizes[sizePopup.indexOfSelectedItem]
+        Settings.shared.fontSize = CGFloat(Settings.fontSizeOptions[sizePopup.indexOfSelectedItem])
+        updatePreview()
+    }
+
+    @objc private func decimalsChanged() {
+        Settings.shared.networkDecimals = Settings.decimalsOptions[decimalsPopup.indexOfSelectedItem]
+        updatePreview()
+    }
+    @objc private func intDigitsChanged() {
+        Settings.shared.networkIntDigits = Settings.intDigitsOptions[intDigitsPopup.indexOfSelectedItem]
+        updatePreview()
+    }
+
+    @objc private func unitSizeChanged() {
+        let idx = unitSizePopup.indexOfSelectedItem
+        Settings.shared.networkUnitFontSize = idx == 0 ? 0 : CGFloat(Settings.fontSizeOptions[idx - 1])
         updatePreview()
     }
 
     @objc private func intervalChanged() {
         let idx = intervalPopup.indexOfSelectedItem
         Settings.shared.updateInterval = Self.intervalOptions[idx].value
-    }
-
-    @objc private func gapChanged() {
-        let value = CGFloat(Int(gapSlider.doubleValue))
-        Settings.shared.componentGap = value
-        gapValueLabel.stringValue = "\(Int(value)) px"
     }
 
     @objc private func restoreDefaults() {

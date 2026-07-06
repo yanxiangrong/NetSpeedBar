@@ -7,6 +7,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var generalView: GeneralSettingsView!
     private var networkView: NetworkSettingsView!
     private var cpuView: CPUSettingsView!
+    private var powerView: PowerSettingsView!
+    private var clockView: ClockSettingsView!
+    private var wifiView: WiFiSettingsView!
+    private var volumeView: VolumeSettingsView!
+    private var proxyView: ProxySettingsView!
+    private var imeView: IMESettingsView!
     private var currentTab = "general"
 
     static func show() {
@@ -24,12 +30,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 300),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
-        window.title = "Settings"
+        window.title = L("NetSpeedBar Settings")
         window.center()
         self.init(window: window)
 
@@ -38,9 +44,41 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         generalView = GeneralSettingsView()
         networkView = NetworkSettingsView()
         cpuView = CPUSettingsView()
+        powerView = PowerSettingsView()
+        clockView = ClockSettingsView()
+        wifiView = WiFiSettingsView()
+        volumeView = VolumeSettingsView()
+        proxyView = ProxySettingsView()
+        imeView = IMESettingsView()
 
         setupToolbar()
         showTab("general", animate: false)
+
+        NotificationCenter.default.addObserver(self, selector: #selector(languageDidChange), name: .appLanguageDidChange, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func languageDidChange() {
+        // 重建工具栏文案与全部标签页视图（视图内静态标签在 setup() 时用 L() 固化，需重建才能刷新）
+        window?.title = L("NetSpeedBar Settings")
+        if let toolbar = window?.toolbar {
+            for item in toolbar.items {
+                item.label = Self.toolbarLabel(item.itemIdentifier.rawValue)
+            }
+        }
+        generalView = GeneralSettingsView()
+        networkView = NetworkSettingsView()
+        cpuView = CPUSettingsView()
+        powerView = PowerSettingsView()
+        clockView = ClockSettingsView()
+        wifiView = WiFiSettingsView()
+        volumeView = VolumeSettingsView()
+        proxyView = ProxySettingsView()
+        imeView = IMESettingsView()
+        showTab(currentTab, animate: false)
     }
 
     private func setupToolbar() {
@@ -49,6 +87,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         toolbar.displayMode = .iconAndLabel
         toolbar.selectedItemIdentifier = NSToolbarItem.Identifier("general")
         window?.toolbar = toolbar
+        // 图标行位于标题下方（System Settings 风格），留出更多内容空间
+        window?.toolbarStyle = .preference
     }
 
     private func showTab(_ tab: String, animate: Bool = true) {
@@ -57,11 +97,26 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         switch tab {
         case "network": newView = networkView
         case "cpu": newView = cpuView
+        case "power": newView = powerView
+        case "clock": newView = clockView
+        case "wifi": newView = wifiView
+        case "volume": newView = volumeView
+        case "proxy": newView = proxyView
+        case "ime": newView = imeView
         default: newView = generalView
         }
 
-        let contentSize = newView.fittingSize
-        let newSize = NSSize(width: max(420, contentSize.width + 40), height: contentSize.height + 40)
+        // 先固定内容宽度再测量高度：含自动换行文字的视图在宽度未定时 fittingSize 高度会算错。
+        // 关键：measure 前必须关闭 translatesAutoresizingMaskIntoConstraints，
+        // 否则零尺寸 frame 生成的必需约束会把 fittingSize 高度压成 0，导致内容被截断。
+        let targetWidth: CGFloat = 640
+        newView.translatesAutoresizingMaskIntoConstraints = false
+        let widthConstraint = newView.widthAnchor.constraint(equalToConstant: targetWidth)
+        widthConstraint.isActive = true
+        newView.layoutSubtreeIfNeeded()
+        let fittingHeight = newView.fittingSize.height
+        widthConstraint.isActive = false
+        let newSize = NSSize(width: targetWidth, height: max(200, ceil(fittingHeight)))
 
         guard let window = window else { return }
 
@@ -71,6 +126,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         newFrame.origin.y = oldFrame.maxY - newFrame.height
 
         window.contentView = newView
+        newView.translatesAutoresizingMaskIntoConstraints = true
         window.setFrame(newFrame, display: true, animate: animate)
     }
 
@@ -82,39 +138,52 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
 extension SettingsWindowController: NSToolbarDelegate {
 
+    static func toolbarLabel(_ id: String) -> String {
+        switch id {
+        case "general": return L("General")
+        case "network": return L("Network")
+        case "cpu": return L("CPU")
+        case "power": return L("Battery")
+        case "clock": return L("Clock")
+        case "wifi": return L("Wi-Fi")
+        case "volume": return L("Volume")
+        case "proxy": return L("Proxy")
+        case "ime": return L("Input Source")
+        default: return id
+        }
+    }
+
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("general"), .init("network"), .init("cpu")]
+        [.init("general"), .init("network"), .init("cpu"), .init("power"), .init("clock"), .init("wifi"), .init("volume"), .init("proxy"), .init("ime")]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("general"), .init("network"), .init("cpu")]
+        [.init("general"), .init("network"), .init("cpu"), .init("power"), .init("clock"), .init("wifi"), .init("volume"), .init("proxy"), .init("ime")]
     }
 
     func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("general"), .init("network"), .init("cpu")]
+        [.init("general"), .init("network"), .init("cpu"), .init("power"), .init("clock"), .init("wifi"), .init("volume"), .init("proxy"), .init("ime")]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        let symbol: String
         switch itemIdentifier.rawValue {
-        case "general":
-            item.label = "General"
-            item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "General")
-            item.target = self
-            item.action = #selector(toolbarItemClicked(_:))
-        case "network":
-            item.label = "Network"
-            item.image = NSImage(systemSymbolName: "network", accessibilityDescription: "Network")
-            item.target = self
-            item.action = #selector(toolbarItemClicked(_:))
-        case "cpu":
-            item.label = "CPU"
-            item.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "CPU")
-            item.target = self
-            item.action = #selector(toolbarItemClicked(_:))
-        default:
-            return nil
+        case "general": symbol = "gearshape"
+        case "network": symbol = "network"
+        case "cpu": symbol = "cpu"
+        case "power": symbol = "bolt.fill"
+        case "clock": symbol = "clock"
+        case "wifi": symbol = "wifi"
+        case "volume": symbol = "speaker.wave.2.fill"
+        case "proxy": symbol = "shippingbox"
+        case "ime": symbol = "keyboard"
+        default: return nil
         }
+        item.label = Self.toolbarLabel(itemIdentifier.rawValue)
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: item.label)
+        item.target = self
+        item.action = #selector(toolbarItemClicked(_:))
         return item
     }
 

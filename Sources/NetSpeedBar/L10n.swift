@@ -1,0 +1,221 @@
+import AppKit
+
+extension Notification.Name {
+    /// 界面语言变化，设置窗口据此重建视图/工具栏文案
+    static let appLanguageDidChange = Notification.Name("AppLanguageDidChange")
+}
+
+/// 运行时可切换的本地化。回落英文（key 即英文文案）。
+/// 用法：L("Show Wi-Fi in Menu Bar")。中文表中缺失的 key 直接回退到英文原文。
+enum L10n {
+
+    /// 当前生效语言：跟随系统时，中文区域返回 .chinese，否则 .english
+    static var current: AppLanguage {
+        switch Settings.shared.appLanguage {
+        case .english: return .english
+        case .chinese: return .chinese
+        case .system:
+            let code = Locale.preferredLanguages.first ?? "en"
+            return code.lowercased().hasPrefix("zh") ? .chinese : .english
+        }
+    }
+
+    static func string(_ key: String) -> String {
+        guard current == .chinese else { return key }
+        return zh[key] ?? key
+    }
+
+    // 中文映射表；未列出的 key 使用英文原文
+    private static let zh: [String: String] = [
+        // General / toolbar
+        "General": "通用",
+        "Network": "网络",
+        "CPU": "处理器",
+        "Power": "电源",
+        "Clock": "时钟",
+        "Wi-Fi": "无线网络",
+        "Volume": "音量",
+        "Proxy": "代理",
+        "Input Source": "输入法",
+        "Language": "语言",
+        "NetSpeedBar Settings": "NetSpeedBar 设置",
+
+        // Language options
+        "Follow System": "跟随系统",
+        "English": "English",
+        "简体中文": "简体中文",
+        "Interface Language:": "界面语言：",
+        "Language changes apply immediately across the app.": "语言更改会立即应用于整个应用。",
+
+        // Common
+        "Restore Defaults": "恢复默认",
+        "Font:": "字体：",
+        "Size:": "字号：",
+        "Decimals:": "小数位：",
+        "Auto": "自动",
+        "Width:": "宽度：",
+        "P-Core Width:": "大核宽度：",
+        "E-Core Width:": "小核宽度：",
+        "Int Digits:": "整数位：",
+        "Unit Size:": "单位字号：",
+        "Same": "跟随数字",
+        "Layout:": "布局：",
+        "System Monospace": "系统等宽字体",
+        "Icon + Value stacked": "图标+数值（上下）",
+        "Side by side": "并排（左右）",
+        "Show icon": "显示图标",
+        "Quit NetSpeedBar": "退出 NetSpeedBar",
+        "Settings…": "设置…",
+        "Open Settings…": "打开设置…",
+
+        // General page
+        "Component Order": "组件顺序",
+        "Separate menu bar items": "分离为独立菜单栏项",
+        "Drag to reorder. Toggle each component in its own tab.": "拖动可排序。在各自标签页中开关组件。",
+        "Launch at Login": "登录时启动",
+        "Show in menu bar:": "在菜单栏显示：",
+        "Component Order:": "组件顺序：",
+        "Show as separate menu bar items": "分离为独立菜单栏项",
+        "Symbol Gap:": "符号间距：",
+        "Unit Gap:": "单位间距：",
+        "Component Gap:": "组件间距：",
+        "Network Speed": "网络速度",
+        "CPU Usage": "CPU 使用率",
+        "Battery Power": "电池功率",
+        "Proxy Speed": "代理速度",
+
+        // Network
+        "Show Network Speed": "显示网络速度",
+        "Symbol Style:": "符号样式：",
+        "Up:": "上行：",
+        "Down:": "下行：",
+        "Blink on activity": "活动时闪烁",
+        "Blink when active": "活动时闪烁",
+        "Blink Speed:": "闪烁速度：",
+        "Vertical": "垂直",
+        "Horizontal": "水平",
+        "Update Interval:": "刷新间隔：",
+
+        // CPU
+        "Show CPU in Menu Bar": "在菜单栏显示 CPU",
+        "Show CPU Usage in Menu Bar": "在菜单栏显示 CPU 使用率",
+        "Display Mode:": "显示模式：",
+        "Core Grid": "核心网格",
+        "Percentage": "百分比",
+        "Color Style:": "颜色样式：",
+        "Fill": "填充",
+        "Color Gradient": "渐变色",
+        "Grid Rows:": "网格行数：",
+        "Core Grid shows a small square for each CPU core. Percentage shows overall CPU utilization.": "核心网格为每个 CPU 核心显示一个小方块。百分比显示整体 CPU 利用率。",
+
+        // Power
+        "Show Power in Menu Bar": "在菜单栏显示电源",
+        "Show Battery Power in Menu Bar": "在菜单栏显示电池功率",
+        "No battery detected on this Mac. The battery power component will stay hidden.": "此 Mac 未检测到电池，电池功率组件将保持隐藏。",
+        "Power Source:": "电源指标：",
+        "Battery": "电池",
+        "Adapter": "适配器",
+        "System": "整机",
+        "Charge Display:": "电量显示：",
+        "Battery Icon": "电池图标",
+        "Show battery percentage": "显示电池百分比",
+        "Show positive terminal": "显示正极端子",
+        "Rounded corners": "圆角",
+        "Battery Edge:": "电池边缘：",
+        "Straight": "平直",
+        "Slanted": "倾斜",
+        "Turn red when battery is low": "电量低时变红",
+        "Low Power Mode": "低电量模式",
+        "Low Power Mode On": "低电量模式已开启",
+        "Using Significant Energy": "正在大量耗电",
+        "Open Battery Settings…": "打开电池设置…",
+        "No data": "暂无数据",
+        "Charge:": "电量：",
+        "State:": "状态：",
+        "Charging": "充电中",
+        "Discharging": "放电中",
+        "Shows battery power in watts (↑ charging / ↓ discharging) over the charge percentage. Power is averaged over recent samples to reduce jitter.": "在电量百分比上方显示电池功率（瓦特，↑ 充电 / ↓ 放电）。功率会对最近采样取平均以减少抖动。",
+
+        // Clock
+        "Show Clock in Menu Bar": "在菜单栏显示时钟",
+        "24-Hour Time": "24 小时制",
+        "Use 24-hour time": "使用 24 小时制",
+        "Show AM/PM": "显示上午/下午",
+        "Show AM/PM (12-hour)": "显示上午/下午（12 小时制）",
+        "Show Weekday": "显示星期",
+        "Show weekday": "显示星期",
+        "Show Date": "显示日期",
+        "Show date": "显示日期",
+        "Show Seconds": "显示秒",
+        "Show seconds": "显示秒",
+        "Flash Separator": "冒号闪烁",
+        "Flash separator (:)": "冒号（:）闪烁",
+        "Two Lines": "两行",
+        "One Line": "一行",
+        "Custom Format:": "自定义格式：",
+        "e.g. EEE HH:mm  (empty = use options)": "例如 EEE HH:mm （留空则使用上方选项）",
+        "Preview: —": "预览：—",
+
+        // Wi-Fi
+        "Show Wi-Fi in Menu Bar": "在菜单栏显示 Wi-Fi",
+        "Signal Value:": "信号值：",
+        "Bars": "格数",
+        "Percent": "百分比",
+        "dBm": "dBm",
+        "Icon Only": "仅图标",
+        "Icon Style:": "图标样式：",
+        "Icon Size:": "图标大小：",
+        "System Icon": "系统图标",
+        "Custom": "自定义",
+        "Arcs": "弧线",
+        "Filled Fan": "实心扇形",
+        "Corner Dot": "左下角圆点",
+        "Show signal icon": "显示信号图标",
+        "Scan Access:": "扫描权限：",
+        "Request Location Access": "请求位置权限",
+        "Granted": "已授权",
+        "Not granted": "未授权",
+
+        // Volume
+        "Show Volume in Menu Bar": "在菜单栏显示音量",
+        "No audio output device detected.": "未检测到音频输出设备。",
+        "Value Style:": "数值样式：",
+        "Value:": "数值：",
+        "Bar": "进度条",
+        "Hidden": "隐藏",
+        "Show volume icon": "显示音量图标",
+        "Show speaker icon": "显示扬声器图标",
+        "Volume updates instantly via system listeners.": "音量通过系统监听即时更新。",
+
+        // Proxy
+        "Show Proxy in Menu Bar": "在菜单栏显示代理",
+        "Controller:": "控制器：",
+        "Unix Socket": "Unix Socket",
+        "TCP": "TCP",
+        "Speed Display:": "速度显示：",
+        "Up / Down": "上行/下行",
+        "Combined": "合并总速度",
+        "Show \"proxy\" label": "显示 “proxy” 文字标识",
+        "Show mode icon": "显示模式图标",
+        "Hide when offline": "离线时隐藏",
+        "Rule": "规则",
+        "Global": "全局",
+        "Direct": "直连",
+
+        // IME
+        "Show Input Source in Menu Bar": "在菜单栏显示输入法",
+        "Show input source name": "显示输入法名称",
+        "Input source switches instantly on system events. Click the menu-bar item to cycle input sources.": "输入法在系统事件时即时更新。点击菜单栏项可循环切换输入法。",
+        "Switch Input Source": "切换输入法",
+        "Show Emoji & Symbols": "显示表情与符号",
+        "Show Keyboard Viewer": "显示虚拟键盘",
+        "Open Keyboard Settings…": "打开键盘设置…",
+        "Current:": "当前：",
+    ]
+}
+
+/// 便捷函数
+func L(_ key: String) -> String { L10n.string(key) }
+
+/// 小数位下拉标题：-1 显示为「Auto/自动」，否则数字本身
+func decimalsOptionLabel(_ d: Int) -> String { d < 0 ? L("Auto") : "\(d)" }

@@ -23,6 +23,67 @@ enum CoreColorStyle: Int, CaseIterable {
     case gradient = 1
 }
 
+enum PowerPercentStyle: Int, CaseIterable {
+    case batteryIcon = 0
+    case percentage = 1
+}
+
+/// 电池图标右边缘样式：直角 或 斜切（更炫酷）
+enum BatteryEdgeStyle: Int, CaseIterable {
+    case straight = 0
+    case slanted = 1
+}
+
+/// 输入法菜单栏图标样式：与系统一致 或 我们自定义的缩写
+enum IMEIconStyle: Int, CaseIterable {
+    case system = 0   // 与系统菜单栏输入法图标一致
+    case custom = 1   // 自定义缩写（A/拼/中/あ…）
+}
+
+enum PowerMetric: Int, CaseIterable {
+    case battery = 0     // 电池充/放电功率
+    case adapter = 1     // 充电器（适配器）输入功率
+    case system = 2      // 整机实时负载
+}
+
+enum WiFiSignalStyle: Int, CaseIterable {
+    case bars = 0
+    case percent = 1
+    case dBm = 2
+    case hidden = 3      // 不显示信号数值/格数文本
+}
+
+/// Wi-Fi 图标风格：自绘同心弧 或 实心扇形（系统风格）
+enum WiFiIconStyle: Int, CaseIterable {
+    case arcs = 0        // 现有同心弧
+    case filledFan = 1   // 实心扇形（系统/WP 风格）
+    case cornerDot = 2   // Windows 风格：圆点在左下角、扇形向右上展开
+}
+
+/// Proxy 速度显示模式
+enum ProxyDisplayMode: Int, CaseIterable {
+    case upDown = 0      // 分别显示上行/下行
+    case combined = 1    // 合并总速度（上+下）
+}
+
+enum VolumeValueStyle: Int, CaseIterable {
+    case percent = 0
+    case bar = 1
+    case hidden = 2
+}
+
+enum ProxyControllerMode: Int, CaseIterable {
+    case unixSocket = 0
+    case tcp = 1
+}
+
+/// 应用界面语言。system 表示跟随系统（回落英文）。
+enum AppLanguage: String, CaseIterable {
+    case system = "system"
+    case english = "en"
+    case chinese = "zh"
+}
+
 extension Notification.Name {
     static let settingsDidChange = Notification.Name("SettingsDidChange")
 }
@@ -30,6 +91,24 @@ extension Notification.Name {
 final class Settings {
 
     static let shared = Settings()
+
+    /// 各组件字体大小的可选项（菜单栏空间有限，上限 24）
+    static let fontSizeOptions: [Int] = [7, 8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24]
+
+    /// 小数位可选项（-1 = 自动精度：整数<10 显示 1 位小数，否则整数；恒为 3 字符宽，最大 999）
+    static let decimalsOptions: [Int] = [-1, 0, 1, 2, 3]
+
+    /// 整数最小位数可选项（1 = 不补齐；>1 时前面补空格右对齐）
+    static let intDigitsOptions: [Int] = [1, 2, 3, 4, 5]
+
+    /// CPU 核心网格块宽度可选项（像素）
+    static let coreWidthOptions: [Int] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20]
+
+    /// 图标缩放可选项（label, 倍数）
+    static let iconScaleOptions: [(label: String, value: CGFloat)] = [
+        ("50%", 0.5), ("75%", 0.75), ("100%", 1.0), ("125%", 1.25),
+        ("150%", 1.5), ("175%", 1.75), ("200%", 2.0),
+    ]
 
     private let defaults = UserDefaults.standard
 
@@ -39,23 +118,101 @@ final class Settings {
 
     func registerDefaults() {
         defaults.register(defaults: [
-            "componentOrder": ["network", "cpu"],
+            "componentOrder": ["network", "cpu", "power", "clock", "wifi", "volume", "proxy"],
             "separateComponents": false,
+            "appLanguage": AppLanguage.system.rawValue,
             "symbolStyle": SymbolStyle.arrow.rawValue,
             "customUpSymbol": "↑",
             "customDownSymbol": "↓",
             "blinkEnabled": true,
-            "blinkSpeed": 1,
+            "blinkSpeed": 2,
             "layoutStyle": LayoutStyle.vertical.rawValue,
             "fontSize": 9.0,
+            "networkDecimals": 1,
+            "networkIntDigits": 1,
+            "networkUnitFontSize": 0.0,
             "componentGap": 4.0,
+            "unitGap": 2.0,
+            "sectionGap": 8.0,
             "updateInterval": 2.0,
             "showCPU": false,
             "cpuDisplayMode": CPUDisplayMode.coreGrid.rawValue,
             "coreColorStyle": CoreColorStyle.fill.rawValue,
-            "cpuUpdateInterval": 2.0,
+            "cpuUpdateInterval": 5.0,
             "cpuFontSize": 9.0,
+            "cpuDecimals": 0,
+            "cpuIntDigits": 1,
+            "cpuUnitFontSize": 0.0,
             "coreGridRows": 2,
+            "cpuPCoreWidth": 6,
+            "cpuECoreWidth": 4,
+            "showPower": false,
+            "powerUpdateInterval": 5.0,
+            "powerFontSize": 9.0,
+            "powerDecimals": 1,
+            "powerIntDigits": 1,
+            "powerUnitFontSize": 0.0,
+            "powerPercentStyle": PowerPercentStyle.batteryIcon.rawValue,
+            "powerMetric": PowerMetric.battery.rawValue,
+            "batteryShowTerminal": true,
+            "batteryRoundedCorners": false,
+            "batteryEdgeStyle": BatteryEdgeStyle.straight.rawValue,
+            "batteryColorWhenLow": true,
+            // Clock
+            "showClock": false,
+            "clockUse24Hour": DateFormatter.usesLocale24Hour,
+            "clockShowAMPM": true,
+            "clockShowWeekday": true,
+            "clockShowDate": true,
+            "clockShowSeconds": false,
+            "clockFlashSeparator": false,
+            "clockLayoutStyle": LayoutStyle.vertical.rawValue,
+            "clockFontSize": 9.0,
+            "clockCustomFormat": "",
+            // Wi-Fi
+            "showWiFi": false,
+            "wifiSignalStyle": WiFiSignalStyle.bars.rawValue,
+            "wifiIconStyle": WiFiIconStyle.arcs.rawValue,
+            "wifiShowIcon": true,
+            "wifiLayoutStyle": LayoutStyle.vertical.rawValue,
+            "wifiUpdateInterval": 5.0,
+            "wifiFontSize": 9.0,
+            "wifiDecimals": 0,
+            "wifiIntDigits": 1,
+            "wifiUnitFontSize": 0.0,
+            "wifiIconScale": 1.0,
+            // Volume
+            "showVolume": false,
+            "volumeValueStyle": VolumeValueStyle.percent.rawValue,
+            "volumeShowIcon": true,
+            "volumeLayoutStyle": LayoutStyle.vertical.rawValue,
+            "volumeUpdateInterval": 2.0,
+            "volumeFontSize": 9.0,
+            "volumeDecimals": 0,
+            "volumeIntDigits": 1,
+            "volumeUnitFontSize": 0.0,
+            "volumeIconScale": 1.0,
+            // Proxy
+            "showProxy": false,
+            "proxyControllerMode": ProxyControllerMode.unixSocket.rawValue,
+            "proxyDisplayMode": ProxyDisplayMode.upDown.rawValue,
+            "proxySocketPath": "/tmp/verge/verge-mihomo.sock",
+            "proxyControllerURL": "http://127.0.0.1:9090",
+            "proxySecret": "",
+            "proxyConnectionsInterval": 2.0,
+            "proxyFontSize": 9.0,
+            "proxyDecimals": 1,
+            "proxyIntDigits": 1,
+            "proxyUnitFontSize": 0.0,
+            "proxyHideWhenOffline": false,
+            "proxyShowLabel": false,
+            "proxyShowModeIcon": false,
+            // IME (输入法)
+            "showIME": false,
+            "imeShowLabel": true,
+            "imeLayoutStyle": LayoutStyle.horizontal.rawValue,
+            "imeFontSize": 9.0,
+            "imeIconStyle": IMEIconStyle.custom.rawValue,
         ])
     }
 
@@ -69,6 +226,11 @@ final class Settings {
     var separateComponents: Bool {
         get { defaults.bool(forKey: "separateComponents") }
         set { defaults.set(newValue, forKey: "separateComponents"); postChange() }
+    }
+
+    var appLanguage: AppLanguage {
+        get { AppLanguage(rawValue: defaults.string(forKey: "appLanguage") ?? "") ?? .system }
+        set { defaults.set(newValue.rawValue, forKey: "appLanguage"); postChange() }
     }
 
     // MARK: - Network Settings
@@ -103,6 +265,35 @@ final class Settings {
         set { defaults.set(newValue.rawValue, forKey: "layoutStyle"); postChange() }
     }
 
+    /// 每个组件独立的布局方向。未显式设置时回退到共享的 layoutStyle，
+    /// 以保留旧版本用户的既有选择。
+    private func componentLayout(_ key: String) -> LayoutStyle {
+        if let raw = defaults.object(forKey: key) as? Int, let style = LayoutStyle(rawValue: raw) {
+            return style
+        }
+        return layoutStyle
+    }
+
+    var networkLayoutStyle: LayoutStyle {
+        get { componentLayout("networkLayoutStyle") }
+        set { defaults.set(newValue.rawValue, forKey: "networkLayoutStyle"); postChange() }
+    }
+
+    var cpuLayoutStyle: LayoutStyle {
+        get { componentLayout("cpuLayoutStyle") }
+        set { defaults.set(newValue.rawValue, forKey: "cpuLayoutStyle"); postChange() }
+    }
+
+    var powerLayoutStyle: LayoutStyle {
+        get { componentLayout("powerLayoutStyle") }
+        set { defaults.set(newValue.rawValue, forKey: "powerLayoutStyle"); postChange() }
+    }
+
+    var proxyLayoutStyle: LayoutStyle {
+        get { componentLayout("proxyLayoutStyle") }
+        set { defaults.set(newValue.rawValue, forKey: "proxyLayoutStyle"); postChange() }
+    }
+
     var fontName: String? {
         get { defaults.string(forKey: "fontName") }
         set { defaults.set(newValue, forKey: "fontName"); postChange() }
@@ -113,9 +304,33 @@ final class Settings {
         set { defaults.set(Double(newValue), forKey: "fontSize"); postChange() }
     }
 
+    var networkDecimals: Int {
+        get { defaults.integer(forKey: "networkDecimals") }
+        set { defaults.set(newValue, forKey: "networkDecimals"); postChange() }
+    }
+    var networkIntDigits: Int {
+        get { max(1, defaults.integer(forKey: "networkIntDigits")) }
+        set { defaults.set(newValue, forKey: "networkIntDigits"); postChange() }
+    }
+
+    var networkUnitFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "networkUnitFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "networkUnitFontSize"); postChange() }
+    }
+
     var componentGap: CGFloat {
         get { CGFloat(defaults.double(forKey: "componentGap")) }
         set { defaults.set(Double(newValue), forKey: "componentGap"); postChange() }
+    }
+
+    var unitGap: CGFloat {
+        get { CGFloat(defaults.double(forKey: "unitGap")) }
+        set { defaults.set(Double(newValue), forKey: "unitGap"); postChange() }
+    }
+
+    var sectionGap: CGFloat {
+        get { CGFloat(defaults.double(forKey: "sectionGap")) }
+        set { defaults.set(Double(newValue), forKey: "sectionGap"); postChange() }
     }
 
     var updateInterval: Double {
@@ -155,15 +370,352 @@ final class Settings {
         set { defaults.set(Double(newValue), forKey: "cpuFontSize"); postChange() }
     }
 
+    var cpuDecimals: Int {
+        get { defaults.integer(forKey: "cpuDecimals") }
+        set { defaults.set(newValue, forKey: "cpuDecimals"); postChange() }
+    }
+    var cpuIntDigits: Int {
+        get { max(1, defaults.integer(forKey: "cpuIntDigits")) }
+        set { defaults.set(newValue, forKey: "cpuIntDigits"); postChange() }
+    }
+
+    var cpuUnitFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "cpuUnitFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "cpuUnitFontSize"); postChange() }
+    }
+
     var coreGridRows: Int {
         get { max(1, defaults.integer(forKey: "coreGridRows")) }
         set { defaults.set(newValue, forKey: "coreGridRows"); postChange() }
+    }
+    var cpuPCoreWidth: Int {
+        get { let v = defaults.integer(forKey: "cpuPCoreWidth"); return v > 0 ? v : 6 }
+        set { defaults.set(newValue, forKey: "cpuPCoreWidth"); postChange() }
+    }
+    var cpuECoreWidth: Int {
+        get { let v = defaults.integer(forKey: "cpuECoreWidth"); return v > 0 ? v : 4 }
+        set { defaults.set(newValue, forKey: "cpuECoreWidth"); postChange() }
+    }
+
+    // MARK: - Power Settings
+
+    var showPower: Bool {
+        get { defaults.bool(forKey: "showPower") }
+        set { defaults.set(newValue, forKey: "showPower"); postChange() }
+    }
+
+    var powerUpdateInterval: Double {
+        get { defaults.double(forKey: "powerUpdateInterval") }
+        set { defaults.set(newValue, forKey: "powerUpdateInterval"); postChange() }
+    }
+
+    var powerFontName: String? {
+        get { defaults.string(forKey: "powerFontName") }
+        set { defaults.set(newValue, forKey: "powerFontName"); postChange() }
+    }
+
+    var powerFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "powerFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "powerFontSize"); postChange() }
+    }
+
+    var powerDecimals: Int {
+        get { defaults.integer(forKey: "powerDecimals") }
+        set { defaults.set(newValue, forKey: "powerDecimals"); postChange() }
+    }
+    var powerIntDigits: Int {
+        get { max(1, defaults.integer(forKey: "powerIntDigits")) }
+        set { defaults.set(newValue, forKey: "powerIntDigits"); postChange() }
+    }
+
+    var powerUnitFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "powerUnitFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "powerUnitFontSize"); postChange() }
+    }
+
+    var powerPercentStyle: PowerPercentStyle {
+        get { PowerPercentStyle(rawValue: defaults.integer(forKey: "powerPercentStyle")) ?? .batteryIcon }
+        set { defaults.set(newValue.rawValue, forKey: "powerPercentStyle"); postChange() }
+    }
+
+    var powerMetric: PowerMetric {
+        get { PowerMetric(rawValue: defaults.integer(forKey: "powerMetric")) ?? .battery }
+        set { defaults.set(newValue.rawValue, forKey: "powerMetric"); postChange() }
+    }
+
+    var batteryShowTerminal: Bool {
+        get { defaults.bool(forKey: "batteryShowTerminal") }
+        set { defaults.set(newValue, forKey: "batteryShowTerminal"); postChange() }
+    }
+
+    var batteryRoundedCorners: Bool {
+        get { defaults.bool(forKey: "batteryRoundedCorners") }
+        set { defaults.set(newValue, forKey: "batteryRoundedCorners"); postChange() }
+    }
+
+    /// 电池图标右边缘样式（直角 / 斜切）
+    var batteryEdgeStyle: BatteryEdgeStyle {
+        get { BatteryEdgeStyle(rawValue: defaults.integer(forKey: "batteryEdgeStyle")) ?? .straight }
+        set { defaults.set(newValue.rawValue, forKey: "batteryEdgeStyle"); postChange() }
+    }
+
+    /// 电量低时电池填充显示红色（与 macOS 一致；低电量模式下为橙色）
+    var batteryColorWhenLow: Bool {
+        get { defaults.bool(forKey: "batteryColorWhenLow") }
+        set { defaults.set(newValue, forKey: "batteryColorWhenLow"); postChange() }
+    }
+
+    // MARK: - Clock Settings
+
+    var showClock: Bool {
+        get { defaults.bool(forKey: "showClock") }
+        set { defaults.set(newValue, forKey: "showClock"); postChange() }
+    }
+    var clockUse24Hour: Bool {
+        get { defaults.bool(forKey: "clockUse24Hour") }
+        set { defaults.set(newValue, forKey: "clockUse24Hour"); postChange() }
+    }
+    var clockShowAMPM: Bool {
+        get { defaults.bool(forKey: "clockShowAMPM") }
+        set { defaults.set(newValue, forKey: "clockShowAMPM"); postChange() }
+    }
+    var clockShowWeekday: Bool {
+        get { defaults.bool(forKey: "clockShowWeekday") }
+        set { defaults.set(newValue, forKey: "clockShowWeekday"); postChange() }
+    }
+    var clockShowDate: Bool {
+        get { defaults.bool(forKey: "clockShowDate") }
+        set { defaults.set(newValue, forKey: "clockShowDate"); postChange() }
+    }
+    var clockShowSeconds: Bool {
+        get { defaults.bool(forKey: "clockShowSeconds") }
+        set { defaults.set(newValue, forKey: "clockShowSeconds"); postChange() }
+    }
+    var clockFlashSeparator: Bool {
+        get { defaults.bool(forKey: "clockFlashSeparator") }
+        set { defaults.set(newValue, forKey: "clockFlashSeparator"); postChange() }
+    }
+    var clockLayoutStyle: LayoutStyle {
+        get { LayoutStyle(rawValue: defaults.integer(forKey: "clockLayoutStyle")) ?? .vertical }
+        set { defaults.set(newValue.rawValue, forKey: "clockLayoutStyle"); postChange() }
+    }
+    var clockFontName: String? {
+        get { defaults.string(forKey: "clockFontName") }
+        set { defaults.set(newValue, forKey: "clockFontName"); postChange() }
+    }
+    var clockFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "clockFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "clockFontSize"); postChange() }
+    }
+    var clockCustomFormat: String {
+        get { defaults.string(forKey: "clockCustomFormat") ?? "" }
+        set { defaults.set(newValue, forKey: "clockCustomFormat"); postChange() }
+    }
+
+    // MARK: - Wi-Fi Settings
+
+    var showWiFi: Bool {
+        get { defaults.bool(forKey: "showWiFi") }
+        set { defaults.set(newValue, forKey: "showWiFi"); postChange() }
+    }
+    var wifiSignalStyle: WiFiSignalStyle {
+        get { WiFiSignalStyle(rawValue: defaults.integer(forKey: "wifiSignalStyle")) ?? .bars }
+        set { defaults.set(newValue.rawValue, forKey: "wifiSignalStyle"); postChange() }
+    }
+    var wifiIconStyle: WiFiIconStyle {
+        get { WiFiIconStyle(rawValue: defaults.integer(forKey: "wifiIconStyle")) ?? .arcs }
+        set { defaults.set(newValue.rawValue, forKey: "wifiIconStyle"); postChange() }
+    }
+    var wifiShowIcon: Bool {
+        get { defaults.bool(forKey: "wifiShowIcon") }
+        set { defaults.set(newValue, forKey: "wifiShowIcon"); postChange() }
+    }
+    var wifiLayoutStyle: LayoutStyle {
+        get { LayoutStyle(rawValue: defaults.integer(forKey: "wifiLayoutStyle")) ?? .vertical }
+        set { defaults.set(newValue.rawValue, forKey: "wifiLayoutStyle"); postChange() }
+    }
+    var wifiUpdateInterval: Double {
+        get { defaults.double(forKey: "wifiUpdateInterval") }
+        set { defaults.set(newValue, forKey: "wifiUpdateInterval"); postChange() }
+    }
+    var wifiFontName: String? {
+        get { defaults.string(forKey: "wifiFontName") }
+        set { defaults.set(newValue, forKey: "wifiFontName"); postChange() }
+    }
+    var wifiFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "wifiFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "wifiFontSize"); postChange() }
+    }
+
+    var wifiDecimals: Int {
+        get { defaults.integer(forKey: "wifiDecimals") }
+        set { defaults.set(newValue, forKey: "wifiDecimals"); postChange() }
+    }
+    var wifiIntDigits: Int {
+        get { max(1, defaults.integer(forKey: "wifiIntDigits")) }
+        set { defaults.set(newValue, forKey: "wifiIntDigits"); postChange() }
+    }
+
+    var wifiUnitFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "wifiUnitFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "wifiUnitFontSize"); postChange() }
+    }
+    /// Wi-Fi 图标相对默认大小的缩放倍数（0.5…2.0）
+    var wifiIconScale: CGFloat {
+        get { let v = CGFloat(defaults.double(forKey: "wifiIconScale")); return v <= 0 ? 1.0 : v }
+        set { defaults.set(Double(newValue), forKey: "wifiIconScale"); postChange() }
+    }
+
+    // MARK: - Volume Settings
+
+    var showVolume: Bool {
+        get { defaults.bool(forKey: "showVolume") }
+        set { defaults.set(newValue, forKey: "showVolume"); postChange() }
+    }
+    var volumeValueStyle: VolumeValueStyle {
+        get { VolumeValueStyle(rawValue: defaults.integer(forKey: "volumeValueStyle")) ?? .percent }
+        set { defaults.set(newValue.rawValue, forKey: "volumeValueStyle"); postChange() }
+    }
+    var volumeShowIcon: Bool {
+        get { defaults.bool(forKey: "volumeShowIcon") }
+        set { defaults.set(newValue, forKey: "volumeShowIcon"); postChange() }
+    }
+    var volumeLayoutStyle: LayoutStyle {
+        get { LayoutStyle(rawValue: defaults.integer(forKey: "volumeLayoutStyle")) ?? .vertical }
+        set { defaults.set(newValue.rawValue, forKey: "volumeLayoutStyle"); postChange() }
+    }
+    var volumeUpdateInterval: Double {
+        get { defaults.double(forKey: "volumeUpdateInterval") }
+        set { defaults.set(newValue, forKey: "volumeUpdateInterval"); postChange() }
+    }
+    var volumeFontName: String? {
+        get { defaults.string(forKey: "volumeFontName") }
+        set { defaults.set(newValue, forKey: "volumeFontName"); postChange() }
+    }
+    var volumeFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "volumeFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "volumeFontSize"); postChange() }
+    }
+
+    var volumeDecimals: Int {
+        get { defaults.integer(forKey: "volumeDecimals") }
+        set { defaults.set(newValue, forKey: "volumeDecimals"); postChange() }
+    }
+    var volumeIntDigits: Int {
+        get { max(1, defaults.integer(forKey: "volumeIntDigits")) }
+        set { defaults.set(newValue, forKey: "volumeIntDigits"); postChange() }
+    }
+
+    var volumeUnitFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "volumeUnitFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "volumeUnitFontSize"); postChange() }
+    }
+    /// 音量图标相对默认大小的缩放倍数（0.5…2.0）
+    var volumeIconScale: CGFloat {
+        get { let v = CGFloat(defaults.double(forKey: "volumeIconScale")); return v <= 0 ? 1.0 : v }
+        set { defaults.set(Double(newValue), forKey: "volumeIconScale"); postChange() }
+    }
+
+    // MARK: - Proxy Settings
+
+    var showProxy: Bool {
+        get { defaults.bool(forKey: "showProxy") }
+        set { defaults.set(newValue, forKey: "showProxy"); postChange() }
+    }
+    var proxyControllerMode: ProxyControllerMode {
+        get { ProxyControllerMode(rawValue: defaults.integer(forKey: "proxyControllerMode")) ?? .unixSocket }
+        set { defaults.set(newValue.rawValue, forKey: "proxyControllerMode"); postChange() }
+    }
+    var proxyDisplayMode: ProxyDisplayMode {
+        get { ProxyDisplayMode(rawValue: defaults.integer(forKey: "proxyDisplayMode")) ?? .upDown }
+        set { defaults.set(newValue.rawValue, forKey: "proxyDisplayMode"); postChange() }
+    }
+    var proxySocketPath: String {
+        get { defaults.string(forKey: "proxySocketPath") ?? "/tmp/verge/verge-mihomo.sock" }
+        set { defaults.set(newValue, forKey: "proxySocketPath"); postChange() }
+    }
+    var proxyControllerURL: String {
+        get { defaults.string(forKey: "proxyControllerURL") ?? "http://127.0.0.1:9090" }
+        set { defaults.set(newValue, forKey: "proxyControllerURL"); postChange() }
+    }
+    var proxySecret: String {
+        get { defaults.string(forKey: "proxySecret") ?? "" }
+        set { defaults.set(newValue, forKey: "proxySecret"); postChange() }
+    }
+    var proxyConnectionsInterval: Double {
+        get { defaults.double(forKey: "proxyConnectionsInterval") }
+        set { defaults.set(newValue, forKey: "proxyConnectionsInterval"); postChange() }
+    }
+    var proxyFontName: String? {
+        get { defaults.string(forKey: "proxyFontName") }
+        set { defaults.set(newValue, forKey: "proxyFontName"); postChange() }
+    }
+    var proxyFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "proxyFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "proxyFontSize"); postChange() }
+    }
+
+    var proxyDecimals: Int {
+        get { defaults.integer(forKey: "proxyDecimals") }
+        set { defaults.set(newValue, forKey: "proxyDecimals"); postChange() }
+    }
+    var proxyIntDigits: Int {
+        get { max(1, defaults.integer(forKey: "proxyIntDigits")) }
+        set { defaults.set(newValue, forKey: "proxyIntDigits"); postChange() }
+    }
+
+    var proxyUnitFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "proxyUnitFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "proxyUnitFontSize"); postChange() }
+    }
+    var proxyHideWhenOffline: Bool {
+        get { defaults.bool(forKey: "proxyHideWhenOffline") }
+        set { defaults.set(newValue, forKey: "proxyHideWhenOffline"); postChange() }
+    }
+    /// 是否显示 "proxy" 文字标识
+    var proxyShowLabel: Bool {
+        get { defaults.bool(forKey: "proxyShowLabel") }
+        set { defaults.set(newValue, forKey: "proxyShowLabel"); postChange() }
+    }
+    /// 是否显示代理模式图标（常规/系统代理/TUN）
+    var proxyShowModeIcon: Bool {
+        get { defaults.bool(forKey: "proxyShowModeIcon") }
+        set { defaults.set(newValue, forKey: "proxyShowModeIcon"); postChange() }
+    }
+
+    // MARK: - IME Settings
+
+    var showIME: Bool {
+        get { defaults.bool(forKey: "showIME") }
+        set { defaults.set(newValue, forKey: "showIME"); postChange() }
+    }
+    /// 是否显示输入法名称文字（关闭则仅图标/缩写）
+    var imeShowLabel: Bool {
+        get { defaults.bool(forKey: "imeShowLabel") }
+        set { defaults.set(newValue, forKey: "imeShowLabel"); postChange() }
+    }
+    var imeLayoutStyle: LayoutStyle {
+        get { componentLayout("imeLayoutStyle") }
+        set { defaults.set(newValue.rawValue, forKey: "imeLayoutStyle"); postChange() }
+    }
+    var imeFontName: String? {
+        get { defaults.string(forKey: "imeFontName") }
+        set { defaults.set(newValue, forKey: "imeFontName"); postChange() }
+    }
+    var imeFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "imeFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "imeFontSize"); postChange() }
+    }
+    /// 输入法菜单栏图标样式（系统一致 / 自定义缩写）
+    var imeIconStyle: IMEIconStyle {
+        get { IMEIconStyle(rawValue: defaults.integer(forKey: "imeIconStyle")) ?? .custom }
+        set { defaults.set(newValue.rawValue, forKey: "imeIconStyle"); postChange() }
     }
 
     // MARK: - Derived
 
     var resolvedFont: NSFont {
-        let size = max(6, min(fontSize, 18))
+        let size = max(6, min(fontSize, 24))
         if let name = fontName, let font = NSFont(name: name, size: size) {
             return font
         }
@@ -171,12 +723,76 @@ final class Settings {
     }
 
     var resolvedCPUFont: NSFont {
-        let size = max(6, min(cpuFontSize, 18))
+        let size = max(6, min(cpuFontSize, 24))
         if let name = cpuFontName, let font = NSFont(name: name, size: size) {
             return font
         }
         return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
+
+    var resolvedPowerFont: NSFont {
+        let size = max(6, min(powerFontSize, 24))
+        if let name = powerFontName, let font = NSFont(name: name, size: size) {
+            return font
+        }
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    var resolvedClockFont: NSFont {
+        let size = max(6, min(clockFontSize, 24))
+        if let name = clockFontName, let font = NSFont(name: name, size: size) {
+            return font
+        }
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    var resolvedWiFiFont: NSFont {
+        let size = max(6, min(wifiFontSize, 24))
+        if let name = wifiFontName, let font = NSFont(name: name, size: size) {
+            return font
+        }
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    var resolvedVolumeFont: NSFont {
+        let size = max(6, min(volumeFontSize, 24))
+        if let name = volumeFontName, let font = NSFont(name: name, size: size) {
+            return font
+        }
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    var resolvedProxyFont: NSFont {
+        let size = max(6, min(proxyFontSize, 24))
+        if let name = proxyFontName, let font = NSFont(name: name, size: size) {
+            return font
+        }
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    var resolvedIMEFont: NSFont {
+        let size = max(6, min(imeFontSize, 24))
+        if let name = imeFontName, let font = NSFont(name: name, size: size) {
+            return font
+        }
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    /// 根据组件字体名与单位字号解析单位字体。unitSize<=0 表示跟随数字字号。
+    private func resolveUnitFont(name: String?, unitSize: CGFloat, numberSize: CGFloat) -> NSFont {
+        let size = unitSize > 0 ? max(6, min(unitSize, 24)) : max(6, min(numberSize, 24))
+        if let name = name, let font = NSFont(name: name, size: size) {
+            return font
+        }
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    var resolvedNetworkUnitFont: NSFont { resolveUnitFont(name: fontName, unitSize: networkUnitFontSize, numberSize: fontSize) }
+    var resolvedCPUUnitFont: NSFont { resolveUnitFont(name: cpuFontName, unitSize: cpuUnitFontSize, numberSize: cpuFontSize) }
+    var resolvedPowerUnitFont: NSFont { resolveUnitFont(name: powerFontName, unitSize: powerUnitFontSize, numberSize: powerFontSize) }
+    var resolvedWiFiUnitFont: NSFont { resolveUnitFont(name: wifiFontName, unitSize: wifiUnitFontSize, numberSize: wifiFontSize) }
+    var resolvedVolumeUnitFont: NSFont { resolveUnitFont(name: volumeFontName, unitSize: volumeUnitFontSize, numberSize: volumeFontSize) }
+    var resolvedProxyUnitFont: NSFont { resolveUnitFont(name: proxyFontName, unitSize: proxyUnitFontSize, numberSize: proxyFontSize) }
 
     var resolvedSymbols: (up: String, down: String) {
         switch symbolStyle {
@@ -195,21 +811,63 @@ final class Settings {
     // MARK: - Restore Defaults
 
     func restoreGeneralDefaults() {
-        for key in ["componentOrder", "separateComponents"] {
+        for key in ["componentOrder", "separateComponents", "componentGap", "unitGap", "sectionGap"] {
             defaults.removeObject(forKey: key)
         }
         postChange()
     }
 
     func restoreNetworkDefaults() {
-        for key in ["symbolStyle", "customUpSymbol", "customDownSymbol", "blinkEnabled", "blinkSpeed", "layoutStyle", "fontName", "fontSize", "componentGap", "updateInterval"] {
+        for key in ["symbolStyle", "customUpSymbol", "customDownSymbol", "blinkEnabled", "blinkSpeed", "layoutStyle", "networkLayoutStyle", "fontName", "fontSize", "networkDecimals", "networkIntDigits", "networkUnitFontSize", "updateInterval"] {
             defaults.removeObject(forKey: key)
         }
         postChange()
     }
 
     func restoreCPUDefaults() {
-        for key in ["showCPU", "cpuDisplayMode", "coreColorStyle", "cpuUpdateInterval", "cpuFontName", "cpuFontSize", "coreGridRows"] {
+        for key in ["showCPU", "cpuDisplayMode", "coreColorStyle", "cpuUpdateInterval", "cpuFontName", "cpuFontSize", "cpuDecimals", "cpuIntDigits", "cpuUnitFontSize", "coreGridRows", "cpuPCoreWidth", "cpuECoreWidth", "cpuLayoutStyle"] {
+            defaults.removeObject(forKey: key)
+        }
+        postChange()
+    }
+
+    func restorePowerDefaults() {
+        for key in ["showPower", "powerUpdateInterval", "powerFontName", "powerFontSize", "powerDecimals", "powerIntDigits", "powerUnitFontSize", "powerPercentStyle", "powerMetric", "batteryShowTerminal", "batteryRoundedCorners", "batteryEdgeStyle", "batteryColorWhenLow", "powerLayoutStyle"] {
+            defaults.removeObject(forKey: key)
+        }
+        postChange()
+    }
+
+    func restoreClockDefaults() {
+        for key in ["showClock", "clockUse24Hour", "clockShowAMPM", "clockShowWeekday", "clockShowDate", "clockShowSeconds", "clockFlashSeparator", "clockLayoutStyle", "clockFontName", "clockFontSize", "clockCustomFormat"] {
+            defaults.removeObject(forKey: key)
+        }
+        postChange()
+    }
+
+    func restoreWiFiDefaults() {
+        for key in ["showWiFi", "wifiSignalStyle", "wifiIconStyle", "wifiShowIcon", "wifiLayoutStyle", "wifiUpdateInterval", "wifiFontName", "wifiFontSize", "wifiDecimals", "wifiIntDigits", "wifiUnitFontSize", "wifiIconScale"] {
+            defaults.removeObject(forKey: key)
+        }
+        postChange()
+    }
+
+    func restoreVolumeDefaults() {
+        for key in ["showVolume", "volumeValueStyle", "volumeShowIcon", "volumeLayoutStyle", "volumeUpdateInterval", "volumeFontName", "volumeFontSize", "volumeDecimals", "volumeIntDigits", "volumeUnitFontSize", "volumeIconScale"] {
+            defaults.removeObject(forKey: key)
+        }
+        postChange()
+    }
+
+    func restoreProxyDefaults() {
+        for key in ["showProxy", "proxyControllerMode", "proxyDisplayMode", "proxySocketPath", "proxyControllerURL", "proxySecret", "proxyConnectionsInterval", "proxyFontName", "proxyFontSize", "proxyDecimals", "proxyIntDigits", "proxyUnitFontSize", "proxyHideWhenOffline", "proxyLayoutStyle", "proxyShowLabel", "proxyShowModeIcon"] {
+            defaults.removeObject(forKey: key)
+        }
+        postChange()
+    }
+
+    func restoreIMEDefaults() {
+        for key in ["showIME", "imeShowLabel", "imeLayoutStyle", "imeFontName", "imeFontSize", "imeIconStyle"] {
             defaults.removeObject(forKey: key)
         }
         postChange()
@@ -242,5 +900,24 @@ final class Settings {
             }
             defaults.removeObject(forKey: "cpuPosition")
         }
+        // 已有用户的 componentOrder 可能缺少后加入的组件，按顺序补齐到末尾
+        if var order = defaults.stringArray(forKey: "componentOrder") {
+            var changed = false
+            for id in ["power", "clock", "wifi", "volume", "proxy", "ime"] where !order.contains(id) {
+                order.append(id)
+                changed = true
+            }
+            if changed {
+                defaults.set(order, forKey: "componentOrder")
+            }
+        }
+    }
+}
+
+extension DateFormatter {
+    /// 当前区域是否默认使用 24 小时制
+    static var usesLocale24Hour: Bool {
+        let fmt = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: Locale.autoupdatingCurrent) ?? ""
+        return !fmt.contains("a")
     }
 }
