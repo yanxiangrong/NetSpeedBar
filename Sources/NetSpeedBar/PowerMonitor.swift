@@ -39,7 +39,8 @@ enum PowerMonitor {
     }
 
     /// 从 AppleSmartBattery 的 PowerTelemetryData 读取整机/适配器/电池功率（单位 mW → W）
-    private static func telemetryWatts() -> (battery: Double, adapter: Double, system: Double)? {
+    /// 返回带符号的电池功率：约定 <0 为充电（吸收），>0 为放电（输出）。
+    private static func telemetryWatts() -> (batterySigned: Double, adapter: Double, systemLoad: Double)? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
@@ -50,16 +51,16 @@ enum PowerMonitor {
               let telemetry = dict["PowerTelemetryData"] as? [String: Any]
         else { return nil }
 
-        // 这些值单位为 mW，可能为负（放电）
+        // 这些值单位为 mW，BatteryPower 可能为负
         let batteryMW = (telemetry["BatteryPower"] as? NSNumber)?.doubleValue
         let adapterMW = (telemetry["SystemPowerIn"] as? NSNumber)?.doubleValue
         let systemMW = (telemetry["SystemLoad"] as? NSNumber)?.doubleValue
 
         guard batteryMW != nil || adapterMW != nil || systemMW != nil else { return nil }
         return (
-            battery: abs(batteryMW ?? 0) / 1000.0,
+            batterySigned: (batteryMW ?? 0) / 1000.0,
             adapter: abs(adapterMW ?? 0) / 1000.0,
-            system: abs(systemMW ?? 0) / 1000.0
+            systemLoad: abs(systemMW ?? 0) / 1000.0
         )
     }
 
@@ -98,9 +99,13 @@ enum PowerMonitor {
 
             // 三种功率来源：优先 AppleSmartBattery 遥测，缺失则回退
             let tel = telemetryWatts()
-            let batteryWatts = tel?.battery ?? batteryWattsFallback
+            // 电池功率取幅值（充/放电都显示为正）
+            let batteryWatts = tel.map { abs($0.batterySigned) } ?? batteryWattsFallback
             let adapterWatts = tel?.adapter ?? 0
-            let systemWatts = tel?.system ?? 0
+            // 整机实时消耗 = 适配器输入 + 电池带符号功率（充电为负，抵扣；放电为正，叠加）。
+            // 注意：遥测里的 SystemLoad 在本机等于 adapter + |battery|（幅值相加），充电时会把充电功率
+            // 错误地计入整机消耗，导致读数虚高（甚至超过充电器额定功率）。这里改用带符号的净功率。
+            let systemWatts = tel.map { max(0, $0.adapter + $0.batterySigned) } ?? 0
 
             return PowerSample(
                 timestamp: CFAbsoluteTimeGetCurrent(),
