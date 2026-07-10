@@ -9,6 +9,7 @@ struct PowerSample {
     let systemWatts: Double   // 整机实时负载功率
     let percentage: Int       // 电量百分比 0...100
     let isCharging: Bool      // 是否正在充电（电流流入电池）
+    let isAdapterConnected: Bool  // 充电器是否已连接（不区分是否满电）
     let isPresent: Bool       // 是否存在电池源
 
     /// 按所选来源取瞬时功率（绝对值）
@@ -91,6 +92,9 @@ enum PowerMonitor {
 
             // 充电状态：电流为正表示流入电池
             let isChargingFlag = (desc[kIOPSIsChargingKey] as? Bool) ?? (current > 0)
+            // 充电器连接状态：外部电源接入（满电也算接着）
+            let powerSourceState = desc[kIOPSPowerSourceStateKey] as? String
+            let isAdapterConnectedFlag = powerSourceState == kIOPSACPowerValue
 
             // 三种功率来源：优先 AppleSmartBattery 遥测，缺失则回退
             let tel = telemetryWatts()
@@ -105,6 +109,7 @@ enum PowerMonitor {
                 systemWatts: systemWatts,
                 percentage: max(0, min(100, percentage)),
                 isCharging: isChargingFlag,
+                isAdapterConnected: isAdapterConnectedFlag,
                 isPresent: true
             )
         }

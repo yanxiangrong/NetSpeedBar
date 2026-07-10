@@ -62,6 +62,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var displayPowerWatts: Double = 0
     private var displayPowerPercentage: Int = 0
     private var displayPowerCharging: Bool = false
+    private var displayPowerAdapterConnected: Bool = false
     private var latestPowerSample: PowerSample?
     private var powerHasBattery: Bool = PowerMonitor.hasBattery
     /// 缓存的低电量模式状态（低频轮询更新，用于电池填充变橙）
@@ -484,6 +485,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 displayPowerWatts = avg
                 displayPowerPercentage = sample.percentage
                 displayPowerCharging = sample.isCharging
+                displayPowerAdapterConnected = sample.isAdapterConnected
                 updatePower = true
             }
         }
@@ -1003,20 +1005,27 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// 进度条总宽度，用于布局测量
     private func batteryGlyphWidth(height: CGFloat) -> CGFloat {
         let body = round(height * 3.2)
-        // 预留正极小方块的宽度
         let terminal = Settings.shared.batteryShowTerminal ? round(height * 0.28) + 1 : 0
-        // 充电时右侧预留闪电符号宽度
-        let bolt = displayPowerCharging ? round(height * 0.62) + 2 : 0
-        return body + terminal + bolt
+        let iconW = chargingIconWidth(height: height)
+        return body + terminal + iconW
     }
 
-    /// 在给定矩形内绘制一个闪电（充电）符号，template 风格
-    private func drawChargingBolt(in rect: NSRect, color: NSColor) {
-        let w = rect.width
-        let h = rect.height
-        let x = rect.minX
-        let y = rect.minY
-        // 经典锯齿闪电：上宽下尖
+    /// 充电图标预留宽度（含间隔），不显示则为 0
+    private func chargingIconWidth(height: CGFloat) -> CGFloat {
+        guard displayPowerAdapterConnected else { return 0 }
+        let style = Settings.shared.chargingIconStyle
+        switch style {
+        case .none: return 0
+        case .bolt:  return round(height * 0.62) + 2
+        case .boltH: return round(height * 1.1) + 2   // 横向：宽大于高
+        case .plug:  return round(height * 0.75) + 2
+        }
+    }
+
+    /// 竖向闪电符号
+    private func drawBoltVertical(in rect: NSRect, color: NSColor) {
+        let w = rect.width; let h = rect.height
+        let x = rect.minX; let y = rect.minY
         let path = NSBezierPath()
         path.move(to: NSPoint(x: x + w * 0.58, y: y + h))
         path.line(to: NSPoint(x: x + w * 0.10, y: y + h * 0.52))
@@ -1025,22 +1034,77 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         path.line(to: NSPoint(x: x + w * 0.90, y: y + h * 0.56))
         path.line(to: NSPoint(x: x + w * 0.54, y: y + h * 0.56))
         path.close()
+        color.setFill(); path.fill()
+    }
+
+    /// 横向闪电符号（旋转90°的闪电，左尖右宽）
+    private func drawBoltHorizontal(in rect: NSRect, color: NSColor) {
+        let w = rect.width; let h = rect.height
+        let x = rect.minX; let y = rect.minY
+        // 镜像竖闪电的 x/y 坐标，做横向版本：左侧为尖端，右侧为宽端
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: x, y: y + h * 0.42))           // 左尖
+        path.line(to: NSPoint(x: x + w * 0.48, y: y + h * 0.90)) // 右上
+        path.line(to: NSPoint(x: x + w * 0.48, y: y + h * 0.56)) // 折回
+        path.line(to: NSPoint(x: x + w, y: y + h * 0.58))        // 右下宽端
+        path.line(to: NSPoint(x: x + w * 0.52, y: y + h * 0.10)) // 右上
+        path.line(to: NSPoint(x: x + w * 0.52, y: y + h * 0.44)) // 折回
+        path.close()
+        color.setFill(); path.fill()
+    }
+
+    /// 插头图标（矩形主体 + 两根插脚）
+    private func drawPlugIcon(in rect: NSRect, color: NSColor) {
+        let w = rect.width; let h = rect.height
+        let x = rect.minX; let y = rect.minY
         color.setFill()
-        path.fill()
+
+        // 插头主体（矩形，右侧）
+        let bodyW = w * 0.55
+        let bodyH = h * 0.7
+        let bodyX = x + w - bodyW
+        let bodyY = y + (h - bodyH) / 2
+        NSBezierPath(roundedRect: NSRect(x: bodyX, y: bodyY, width: bodyW, height: bodyH),
+                     xRadius: max(1, h * 0.08), yRadius: max(1, h * 0.08)).fill()
+
+        // 两根插脚（短矩形，从主体左侧伸出）
+        let pinW = w * 0.28
+        let pinH = h * 0.13
+        let pinGap = h * 0.22
+        let pinY1 = y + h / 2 + pinGap / 2
+        let pinY2 = y + h / 2 - pinGap / 2 - pinH
+        NSBezierPath(rect: NSRect(x: x, y: pinY1, width: pinW, height: pinH)).fill()
+        NSBezierPath(rect: NSRect(x: x, y: pinY2, width: pinW, height: pinH)).fill()
+
+        // 主体左侧到插脚的连接线（短横条）
+        let connW = w * 0.2
+        let connH = pinGap + pinH * 2
+        let connX = x + pinW
+        let connY = pinY2
+        NSBezierPath(rect: NSRect(x: connX, y: connY, width: connW, height: connH)).fill()
+    }
+
+    /// 分发绘制充电图标
+    private func drawChargingIcon(in rect: NSRect, color: NSColor) {
+        switch Settings.shared.chargingIconStyle {
+        case .none: break
+        case .bolt:  drawBoltVertical(in: rect, color: color)
+        case .boltH: drawBoltHorizontal(in: rect, color: color)
+        case .plug:  drawPlugIcon(in: rect, color: color)
+        }
     }
 
     /// 绘制一个电量比例填充的进度条。
-    /// - color: 边框/闪电颜色（模板前景色）
+    /// - color: 边框/充电图标颜色（模板前景色）
     /// - fillColor: 电量填充颜色（低电量红 / 低电量模式橙 / 否则同 color）
     private func drawBatteryGlyph(at origin: CGPoint, height: CGFloat, percentage: Int, color: NSColor, fillColor: NSColor? = nil) {
         let settings = Settings.shared
         let fill = fillColor ?? color
         let lineWidth: CGFloat = 1
-        let charging = displayPowerCharging
         let slanted = settings.batteryEdgeStyle == .slanted
-        // 电池主体宽度（扣除闪电预留区，使闪电位于图标右侧）
-        let boltReserve = charging ? round(height * 0.62) + 2 : 0
-        let fullWidth = batteryGlyphWidth(height: height) - boltReserve
+        // 充电图标预留区（充电器接上才显示）
+        let iconReserve = chargingIconWidth(height: height)
+        let fullWidth = batteryGlyphWidth(height: height) - iconReserve
 
         // 正极小方块尺寸
         let showTerminal = settings.batteryShowTerminal
@@ -1118,17 +1182,31 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
         }
 
-        // 充电时在电池图标右侧绘制闪电符号
-        if charging {
-            let boltW = round(height * 0.55)
-            let boltH = round(height * 0.9)
-            let boltRect = NSRect(
-                x: origin.x + fullWidth + 2,
-                y: origin.y + (height - boltH) / 2,
-                width: boltW,
-                height: boltH
-            )
-            drawChargingBolt(in: boltRect, color: color)
+        // 充电器接上时在电池图标右侧绘制充电图标
+        if displayPowerAdapterConnected && iconReserve > 0 {
+            let style = settings.chargingIconStyle
+            let iconGap: CGFloat = 2
+            let iconX = origin.x + fullWidth + iconGap
+            let iconRect: NSRect
+            switch style {
+            case .bolt:
+                let boltW = round(height * 0.55)
+                let boltH = round(height * 0.9)
+                iconRect = NSRect(x: iconX, y: origin.y + (height - boltH) / 2, width: boltW, height: boltH)
+            case .boltH:
+                let boltW = round(height * 1.05)
+                let boltH = round(height * 0.6)
+                iconRect = NSRect(x: iconX, y: origin.y + (height - boltH) / 2, width: boltW, height: boltH)
+            case .plug:
+                let plugW = round(height * 0.7)
+                let plugH = round(height * 0.85)
+                iconRect = NSRect(x: iconX, y: origin.y + (height - plugH) / 2, width: plugW, height: plugH)
+            case .none:
+                iconRect = .zero
+            }
+            if style != .none {
+                drawChargingIcon(in: iconRect, color: color)
+            }
         }
     }
 
@@ -2024,12 +2102,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                     displayPowerWatts = w
                     displayPowerPercentage = sample.percentage
                     displayPowerCharging = sample.isCharging
+                    displayPowerAdapterConnected = sample.isAdapterConnected
                 }
             } else if latestPowerSample == nil, let sample = PowerMonitor.snapshot() {
                 latestPowerSample = sample
                 displayPowerWatts = sample.watts(for: settings.powerMetric)
                 displayPowerPercentage = sample.percentage
                 displayPowerCharging = sample.isCharging
+                displayPowerAdapterConnected = sample.isAdapterConnected
             }
         } else {
             latestPowerSample = nil

@@ -8,6 +8,7 @@ final class PowerSettingsView: NSView {
     private var terminalCheckbox: NSButton!
     private var roundedCheckbox: NSButton!
     private var edgeStyleSegment: NSSegmentedControl!
+    private var chargingIconSegment: NSSegmentedControl!
     private var colorLowCheckbox: NSButton!
     private var layoutSegment: NSSegmentedControl!
     private var intervalPopup: NSPopUpButton!
@@ -89,6 +90,14 @@ final class PowerSettingsView: NSView {
         edgeStyleSegment = NSSegmentedControl(labels: [L("Straight"), L("Slanted")], trackingMode: .selectOne, target: self, action: #selector(edgeStyleChanged))
         edgeRow.addArrangedSubview(edgeStyleSegment)
         stack.addArrangedSubview(edgeRow)
+
+        // 充电图标样式
+        let chargingIconRow = makeRow(L("Charging Icon:"))
+        chargingIconSegment = NSSegmentedControl(
+            labels: ["⚡ " + L("Bolt"), "⚡ " + L("Bolt H"), "🔌 " + L("Plug"), L("None")],
+            trackingMode: .selectOne, target: self, action: #selector(chargingIconChanged))
+        chargingIconRow.addArrangedSubview(chargingIconSegment)
+        stack.addArrangedSubview(chargingIconRow)
 
         colorLowCheckbox = NSButton(checkboxWithTitle: L("Turn red when battery is low"), target: self, action: #selector(colorLowChanged))
         stack.addArrangedSubview(colorLowCheckbox)
@@ -203,6 +212,7 @@ final class PowerSettingsView: NSView {
         roundedCheckbox.state = s.batteryRoundedCorners ? .on : .off
         edgeStyleSegment.selectedSegment = s.batteryEdgeStyle.rawValue
         colorLowCheckbox.state = s.batteryColorWhenLow ? .on : .off
+        chargingIconSegment.selectedSegment = s.chargingIconStyle.rawValue
         layoutSegment.selectedSegment = s.powerLayoutStyle.rawValue
 
         let intervalIdx = Self.intervalOptions.firstIndex(where: { $0.value == s.powerUpdateInterval }) ?? 3
@@ -241,6 +251,7 @@ final class PowerSettingsView: NSView {
         roundedCheckbox.isEnabled = batteryIconEnabled
         edgeStyleSegment.isEnabled = batteryIconEnabled
         colorLowCheckbox.isEnabled = batteryIconEnabled
+        chargingIconSegment.isEnabled = batteryIconEnabled
         layoutSegment.isEnabled = enabled
         intervalPopup.isEnabled = enabled
         fontPopup.isEnabled = enabled
@@ -274,6 +285,10 @@ final class PowerSettingsView: NSView {
 
     @objc private func edgeStyleChanged() {
         Settings.shared.batteryEdgeStyle = BatteryEdgeStyle(rawValue: edgeStyleSegment.selectedSegment) ?? .straight
+    }
+
+    @objc private func chargingIconChanged() {
+        Settings.shared.chargingIconStyle = ChargingIconStyle(rawValue: chargingIconSegment.selectedSegment) ?? .bolt
     }
 
     @objc private func colorLowChanged() {

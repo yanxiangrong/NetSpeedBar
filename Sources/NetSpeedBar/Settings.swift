@@ -34,6 +34,14 @@ enum BatteryEdgeStyle: Int, CaseIterable {
     case slanted = 1
 }
 
+/// 充电器图标样式
+enum ChargingIconStyle: Int, CaseIterable {
+    case bolt = 0       // 竖向闪电（默认，经典）
+    case boltH = 1      // 横向闪电（Water-drop 风格）
+    case plug = 2       // 插头（Windows 风格）
+    case none = 3       // 不显示充电图标
+}
+
 /// 输入法菜单栏图标样式：与系统一致 或 我们自定义的缩写
 enum IMEIconStyle: Int, CaseIterable {
     case system = 0   // 与系统菜单栏输入法图标一致
@@ -158,6 +166,7 @@ final class Settings {
             "batteryRoundedCorners": false,
             "batteryEdgeStyle": BatteryEdgeStyle.straight.rawValue,
             "batteryColorWhenLow": true,
+            "chargingIconStyle": ChargingIconStyle.bolt.rawValue,
             // Clock
             "showClock": false,
             "clockUse24Hour": DateFormatter.usesLocale24Hour,
@@ -463,6 +472,11 @@ final class Settings {
     var batteryColorWhenLow: Bool {
         get { defaults.bool(forKey: "batteryColorWhenLow") }
         set { defaults.set(newValue, forKey: "batteryColorWhenLow"); postChange() }
+    }
+
+    var chargingIconStyle: ChargingIconStyle {
+        get { ChargingIconStyle(rawValue: defaults.integer(forKey: "chargingIconStyle")) ?? .bolt }
+        set { defaults.set(newValue.rawValue, forKey: "chargingIconStyle"); postChange() }
     }
 
     // MARK: - Clock Settings
@@ -832,7 +846,7 @@ final class Settings {
     }
 
     func restorePowerDefaults() {
-        for key in ["showPower", "powerUpdateInterval", "powerFontName", "powerFontSize", "powerDecimals", "powerIntDigits", "powerUnitFontSize", "powerPercentStyle", "powerMetric", "batteryShowTerminal", "batteryRoundedCorners", "batteryEdgeStyle", "batteryColorWhenLow", "powerLayoutStyle"] {
+        for key in ["showPower", "powerUpdateInterval", "powerFontName", "powerFontSize", "powerDecimals", "powerIntDigits", "powerUnitFontSize", "powerPercentStyle", "powerMetric", "batteryShowTerminal", "batteryRoundedCorners", "batteryEdgeStyle", "batteryColorWhenLow", "chargingIconStyle", "powerLayoutStyle"] {
             defaults.removeObject(forKey: key)
         }
         postChange()
