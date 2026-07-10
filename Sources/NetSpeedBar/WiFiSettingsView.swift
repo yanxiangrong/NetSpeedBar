@@ -9,6 +9,8 @@ final class WiFiSettingsView: NSView {
     private var showIconCheckbox: NSButton!
     private var iconScalePopup: NSPopUpButton!
     private var layoutSegment: NSSegmentedControl!
+    private var iconAlignLabel: NSTextField!
+    private var iconAlignSegment: NSSegmentedControl!
     private var fontPopup: NSPopUpButton!
     private var sizePopup: NSPopUpButton!
     private var decimalsPopup: NSPopUpButton!
@@ -82,6 +84,13 @@ final class WiFiSettingsView: NSView {
         layoutSegment = NSSegmentedControl(labels: ["Icon + Value stacked", "Side by side"], trackingMode: .selectOne, target: self, action: #selector(layoutChanged))
         layoutRow.addArrangedSubview(layoutSegment)
         stack.addArrangedSubview(layoutRow)
+
+        // 横向布局下图标垂直对齐
+        let alignRow = makeRow(L("Icon Align:"))
+        iconAlignLabel = (alignRow.arrangedSubviews.first as! NSTextField)
+        iconAlignSegment = NSSegmentedControl(labels: [L("Center"), L("Bottom")], trackingMode: .selectOne, target: self, action: #selector(iconAlignChanged))
+        alignRow.addArrangedSubview(iconAlignSegment)
+        stack.addArrangedSubview(alignRow)
 
         let updateNote = NSTextField(wrappingLabelWithString: "Wi-Fi updates automatically on system events (power, connection, signal changes).")
         updateNote.isEditable = false
@@ -180,6 +189,7 @@ final class WiFiSettingsView: NSView {
         let scaleIdx = Settings.iconScaleOptions.firstIndex(where: { abs($0.value - s.wifiIconScale) < 0.01 }) ?? 2
         iconScalePopup.selectItem(at: scaleIdx)
         layoutSegment.selectedSegment = s.wifiLayoutStyle == .vertical ? 0 : 1
+        iconAlignSegment.selectedSegment = s.wifiIconAlign.rawValue
 
         if let name = s.wifiFontName, let i = availableFonts.firstIndex(of: name) {
             fontPopup.selectItem(at: i + 1)
@@ -211,6 +221,10 @@ final class WiFiSettingsView: NSView {
         showIconCheckbox.isEnabled = on
         iconScalePopup.isEnabled = on && showIconCheckbox.state == .on
         layoutSegment.isEnabled = on && showIconCheckbox.state == .on
+        // 图标对齐仅在“横向”（Side by side）且显示图标时有效
+        let alignOn = on && showIconCheckbox.state == .on && Settings.shared.wifiLayoutStyle == .horizontal
+        iconAlignSegment.isEnabled = alignOn
+        iconAlignLabel.textColor = alignOn ? .labelColor : .disabledControlTextColor
         fontPopup.isEnabled = on
         sizePopup.isEnabled = on
         decimalsPopup.isEnabled = on
@@ -241,7 +255,8 @@ final class WiFiSettingsView: NSView {
     @objc private func iconStyleChanged() { Settings.shared.wifiIconStyle = WiFiIconStyle(rawValue: iconStyleSegment.selectedSegment) ?? .arcs }
     @objc private func iconChanged() { Settings.shared.wifiShowIcon = showIconCheckbox.state == .on; updateEnabled() }
     @objc private func iconScaleChanged() { Settings.shared.wifiIconScale = Settings.iconScaleOptions[iconScalePopup.indexOfSelectedItem].value }
-    @objc private func layoutChanged() { Settings.shared.wifiLayoutStyle = layoutSegment.selectedSegment == 0 ? .vertical : .horizontal }
+    @objc private func layoutChanged() { Settings.shared.wifiLayoutStyle = layoutSegment.selectedSegment == 0 ? .vertical : .horizontal; updateEnabled() }
+    @objc private func iconAlignChanged() { Settings.shared.wifiIconAlign = WiFiIconAlign(rawValue: iconAlignSegment.selectedSegment) ?? .center }
     @objc private func fontChanged() {
         let idx = fontPopup.indexOfSelectedItem
         Settings.shared.wifiFontName = idx == 0 ? nil : availableFonts[idx - 1]

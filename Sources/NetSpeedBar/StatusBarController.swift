@@ -1526,9 +1526,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             let iconW = showIcon ? iconSize : 0
             let totalWidth = iconW + gap + valWidth
             let yOffset = (menuBarHeight - valHeight) / 2
+            // 图标垂直对齐：居中，或向下对齐（图标底边与其他两行组件第二行文字的可见底部/基线对齐）
+            let refLineHeight = settings.fontSize + 2
+            let refTopPadding = (menuBarHeight - refLineHeight * 2) / 2
+            // 第二行文字基线 = 该行绘制原点 + |descender|，数字的可见底部即落在基线上
+            let baseline = refTopPadding + abs(settings.resolvedFont.descender)
+            let iconY: CGFloat = settings.wifiIconAlign == .bottom
+                ? baseline
+                : (menuBarHeight - iconSize) / 2
             return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { [self] _ in
                 if showIcon {
-                    drawWiFiGlyph(at: NSPoint(x: 0, y: (menuBarHeight - iconSize) / 2), size: iconSize, bars: bars, poweredOn: poweredOn, color: color)
+                    drawWiFiGlyph(at: NSPoint(x: 0, y: iconY), size: iconSize, bars: bars, poweredOn: poweredOn, color: color)
                 }
                 drawValue(atX: iconW + gap, y: yOffset)
                 return true

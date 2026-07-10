@@ -10,6 +10,8 @@ final class GeneralSettingsView: NSView {
     private var unitGapValueLabel: NSTextField!
     private var sectionGapSlider: NSSlider!
     private var sectionGapValueLabel: NSTextField!
+    private var systemSpacingPopup: NSPopUpButton!
+    private var systemSpacingNote: NSTextField!
     private var orderLabels: [NSTextField] = []
     private var orderMoveUpButtons: [NSButton] = []
     private var orderMoveDownButtons: [NSButton] = []
@@ -113,6 +115,23 @@ final class GeneralSettingsView: NSView {
         sectionGapRow.addArrangedSubview(sectionGapValueLabel)
         stack.addArrangedSubview(sectionGapRow)
 
+        // macOS 系统菜单栏项间距
+        let sysRow = makeRow(L("System Item Spacing:"))
+        systemSpacingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for v in Self.systemSpacingOptions {
+            systemSpacingPopup.addItem(withTitle: v < 0 ? L("System Default") : "\(v) px")
+        }
+        systemSpacingPopup.target = self
+        systemSpacingPopup.action = #selector(systemSpacingChanged)
+        sysRow.addArrangedSubview(systemSpacingPopup)
+        stack.addArrangedSubview(sysRow)
+
+        systemSpacingNote = NSTextField(wrappingLabelWithString: L("Applies to all menu bar apps. Log out and back in for the change to fully take effect."))
+        systemSpacingNote.isEditable = false
+        systemSpacingNote.textColor = .secondaryLabelColor
+        systemSpacingNote.preferredMaxLayoutWidth = 400
+        stack.addArrangedSubview(systemSpacingNote)
+
         let restoreButton = NSButton(title: "Restore Defaults", target: self, action: #selector(restoreDefaults))
         restoreButton.bezelStyle = .rounded
         stack.addArrangedSubview(restoreButton)
@@ -127,6 +146,8 @@ final class GeneralSettingsView: NSView {
         row.addArrangedSubview(label)
         return row
     }
+
+    private static let systemSpacingOptions: [Int] = [-1, 0, 2, 4, 6, 8, 10, 12, 16]
 
     private static let componentNames: [String: String] = [
         "network": "Network Speed",
@@ -207,6 +228,8 @@ final class GeneralSettingsView: NSView {
         unitGapValueLabel.stringValue = "\(Int(s.unitGap)) px"
         sectionGapSlider.doubleValue = Double(s.sectionGap)
         sectionGapValueLabel.stringValue = "\(Int(s.sectionGap)) px"
+        let spacingIdx = Self.systemSpacingOptions.firstIndex(of: s.systemItemSpacing) ?? 0
+        systemSpacingPopup.selectItem(at: spacingIdx)
         rebuildOrderUI()
     }
 
@@ -228,6 +251,10 @@ final class GeneralSettingsView: NSView {
         let value = CGFloat(Int(sectionGapSlider.doubleValue))
         Settings.shared.sectionGap = value
         sectionGapValueLabel.stringValue = "\(Int(value)) px"
+    }
+
+    @objc private func systemSpacingChanged() {
+        Settings.shared.systemItemSpacing = Self.systemSpacingOptions[systemSpacingPopup.indexOfSelectedItem]
     }
 
     @objc private func launchAtLoginChanged() {

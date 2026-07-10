@@ -68,6 +68,12 @@ enum WiFiIconStyle: Int, CaseIterable {
     case cornerDot = 2   // Windows 风格：圆点在左下角、扇形向右上展开
 }
 
+/// Wi-Fi 图标垂直对齐（横向布局下相对数值的对齐方式）
+enum WiFiIconAlign: Int, CaseIterable {
+    case center = 0      // 垂直居中
+    case bottom = 1      // 向下对齐（与数值基线/底部对齐）
+}
+
 /// Proxy 速度显示模式
 enum ProxyDisplayMode: Int, CaseIterable {
     case upDown = 0      // 分别显示上行/下行
@@ -142,6 +148,7 @@ final class Settings {
             "componentGap": 4.0,
             "unitGap": 2.0,
             "sectionGap": 8.0,
+            "systemItemSpacing": -1,
             "updateInterval": 2.0,
             "showCPU": false,
             "cpuDisplayMode": CPUDisplayMode.coreGrid.rawValue,
@@ -184,6 +191,7 @@ final class Settings {
             "wifiIconStyle": WiFiIconStyle.arcs.rawValue,
             "wifiShowIcon": true,
             "wifiLayoutStyle": LayoutStyle.vertical.rawValue,
+            "wifiIconAlign": WiFiIconAlign.center.rawValue,
             "wifiUpdateInterval": 5.0,
             "wifiFontSize": 9.0,
             "wifiDecimals": 0,
@@ -340,6 +348,32 @@ final class Settings {
     var sectionGap: CGFloat {
         get { CGFloat(defaults.double(forKey: "sectionGap")) }
         set { defaults.set(Double(newValue), forKey: "sectionGap"); postChange() }
+    }
+
+    /// macOS 系统菜单栏项间距（写入全局域 NSStatusItemSpacing / NSStatusItemSelectionPadding）。
+    /// -1 表示不覆盖系统默认值。修改后需注销/重启菜单栏才生效。
+    var systemItemSpacing: Int {
+        get {
+            if defaults.object(forKey: "systemItemSpacing") == nil { return -1 }
+            return defaults.integer(forKey: "systemItemSpacing")
+        }
+        set {
+            defaults.set(newValue, forKey: "systemItemSpacing")
+            Settings.applySystemItemSpacing(newValue)
+            postChange()
+        }
+    }
+
+    /// 将系统菜单栏项间距写入全局域。value < 0 时移除覆盖，恢复系统默认。
+    static func applySystemItemSpacing(_ value: Int) {
+        let global = UserDefaults.standard
+        if value < 0 {
+            global.removeObject(forKey: "NSStatusItemSpacing")
+            global.removeObject(forKey: "NSStatusItemSelectionPadding")
+        } else {
+            global.set(value, forKey: "NSStatusItemSpacing")
+            global.set(value, forKey: "NSStatusItemSelectionPadding")
+        }
     }
 
     var updateInterval: Double {
@@ -547,6 +581,10 @@ final class Settings {
     var wifiLayoutStyle: LayoutStyle {
         get { LayoutStyle(rawValue: defaults.integer(forKey: "wifiLayoutStyle")) ?? .vertical }
         set { defaults.set(newValue.rawValue, forKey: "wifiLayoutStyle"); postChange() }
+    }
+    var wifiIconAlign: WiFiIconAlign {
+        get { WiFiIconAlign(rawValue: defaults.integer(forKey: "wifiIconAlign")) ?? .center }
+        set { defaults.set(newValue.rawValue, forKey: "wifiIconAlign"); postChange() }
     }
     var wifiUpdateInterval: Double {
         get { defaults.double(forKey: "wifiUpdateInterval") }
@@ -825,9 +863,10 @@ final class Settings {
     // MARK: - Restore Defaults
 
     func restoreGeneralDefaults() {
-        for key in ["componentOrder", "separateComponents", "componentGap", "unitGap", "sectionGap"] {
+        for key in ["componentOrder", "separateComponents", "componentGap", "unitGap", "sectionGap", "systemItemSpacing"] {
             defaults.removeObject(forKey: key)
         }
+        Settings.applySystemItemSpacing(-1)
         postChange()
     }
 
@@ -860,7 +899,7 @@ final class Settings {
     }
 
     func restoreWiFiDefaults() {
-        for key in ["showWiFi", "wifiSignalStyle", "wifiIconStyle", "wifiShowIcon", "wifiLayoutStyle", "wifiUpdateInterval", "wifiFontName", "wifiFontSize", "wifiDecimals", "wifiIntDigits", "wifiUnitFontSize", "wifiIconScale"] {
+        for key in ["showWiFi", "wifiSignalStyle", "wifiIconStyle", "wifiShowIcon", "wifiLayoutStyle", "wifiIconAlign", "wifiUpdateInterval", "wifiFontName", "wifiFontSize", "wifiDecimals", "wifiIntDigits", "wifiUnitFontSize", "wifiIconScale"] {
             defaults.removeObject(forKey: key)
         }
         postChange()
