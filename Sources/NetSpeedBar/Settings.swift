@@ -364,16 +364,28 @@ final class Settings {
         }
     }
 
-    /// 将系统菜单栏项间距写入全局域。value < 0 时移除覆盖，恢复系统默认。
+    /// 将系统菜单栏项间距写入全局域（等价于 `defaults -currentHost write -globalDomain ...`）。
+    /// value < 0 时移除覆盖，恢复系统默认。修改后需注销/重启菜单栏才生效。
+    ///
+    /// 注意：必须写入 kCFPreferencesAnyApplication + kCFPreferencesCurrentHost，
+    /// 而不是本应用自己的域——macOS 仅从 currentHost 全局域读取这两个键。
     static func applySystemItemSpacing(_ value: Int) {
-        let global = UserDefaults.standard
-        if value < 0 {
-            global.removeObject(forKey: "NSStatusItemSpacing")
-            global.removeObject(forKey: "NSStatusItemSelectionPadding")
-        } else {
-            global.set(value, forKey: "NSStatusItemSpacing")
-            global.set(value, forKey: "NSStatusItemSelectionPadding")
+        let keys = ["NSStatusItemSpacing", "NSStatusItemSelectionPadding"]
+        for key in keys {
+            let cfValue: CFNumber? = value < 0 ? nil : value as CFNumber
+            CFPreferencesSetValue(
+                key as CFString,
+                cfValue,
+                kCFPreferencesAnyApplication,
+                kCFPreferencesCurrentUser,
+                kCFPreferencesCurrentHost
+            )
         }
+        CFPreferencesSynchronize(
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesCurrentHost
+        )
     }
 
     var updateInterval: Double {
