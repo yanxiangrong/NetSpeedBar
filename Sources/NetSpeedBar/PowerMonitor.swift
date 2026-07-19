@@ -39,7 +39,7 @@ enum PowerMonitor {
     }
 
     /// 从 AppleSmartBattery 的 PowerTelemetryData 读取整机/适配器/电池功率（单位 mW → W）
-    /// 返回带符号的电池功率：约定 <0 为充电（吸收），>0 为放电（输出）。
+    /// 返回带符号的电池功率：本机约定 >0 为充电（吸收），<0 为放电（输出）。
     private static func telemetryWatts() -> (batterySigned: Double, adapter: Double, systemLoad: Double)? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         guard service != 0 else { return nil }
@@ -102,10 +102,12 @@ enum PowerMonitor {
             // 电池功率取幅值（充/放电都显示为正）
             let batteryWatts = tel.map { abs($0.batterySigned) } ?? batteryWattsFallback
             let adapterWatts = tel?.adapter ?? 0
-            // 整机实时消耗 = 适配器输入 + 电池带符号功率（充电为负，抵扣；放电为正，叠加）。
-            // 注意：遥测里的 SystemLoad 在本机等于 adapter + |battery|（幅值相加），充电时会把充电功率
-            // 错误地计入整机消耗，导致读数虚高（甚至超过充电器额定功率）。这里改用带符号的净功率。
-            let systemWatts = tel.map { max(0, $0.adapter + $0.batterySigned) } ?? 0
+            // 整机实时消耗 = 适配器输入 − 电池带符号功率。
+            // 本机遥测约定 BatteryPower 充电为正（吸收）、放电为负（输出）：
+            //   充电时电池吸收的功率来自适配器，需从输入里扣除；
+            //   放电时电池向系统补充功率，需叠加到输入上。
+            // 该式恰好等于遥测里的 SystemLoad，故直接采用 SystemLoad 亦可。
+            let systemWatts = tel.map { max(0, $0.adapter - $0.batterySigned) } ?? 0
 
             return PowerSample(
                 timestamp: CFAbsoluteTimeGetCurrent(),
