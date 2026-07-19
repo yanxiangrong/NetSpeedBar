@@ -1389,8 +1389,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let center = NSPoint(x: origin.x + size / 2, y: origin.y + size * 0.16)
         let dotRadius = max(1.0, size * 0.09)
 
-        // 中心点
-        color.setFill()
+        // 中心点：关机时淡显，与文字 off 一致
+        (poweredOn ? color : color.withAlphaComponent(0.28)).setFill()
         NSBezierPath(ovalIn: NSRect(x: center.x - dotRadius, y: center.y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)).fill()
 
         // 三段圆弧，bars>=2/3/4 对应点亮外圈
@@ -1436,18 +1436,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// Windows 风格 Wi-Fi 图标：圆点在左下角，扇形圆弧向右上方展开（完整 90°，含描边不超出 size 方框）
     private func drawWiFiCornerDot(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, color: NSColor) {
         let lineWidth = max(1.0, size * 0.08)
-        // 描边有宽度，需在四周留出 lineWidth/2 的余量，避免最外圈圆弧被画布边界裁切
-        let pad = lineWidth / 2 + 0.5
-        // 外弧半径：apex + outerR + 描边半宽 恰好落在方框内边缘
-        let outerR = size - pad * 2
-        // 顶点（圆弧圆心）在左下角；整组图形（apex→apex+outerR）在方框内水平/垂直居中
-        let extent = outerR + pad          // 从 apex 到最外圈描边外缘的距离
-        let inset = (size - extent) / 2
+        // 顶点（圆弧圆心）锚定在真实左下角，仅留半个描边宽的余量，避免圆点被画布边界裁切
+        let inset = lineWidth / 2
         let apex = NSPoint(x: origin.x + inset, y: origin.y + inset)
+        // 外弧半径最大化：最外圈描边外缘恰好落在方框右/上内边缘，消除右侧空白
+        let outerR = size - lineWidth
 
-        // 左下角实心 1/4 圆（与弧形同心，0°→90°）
+        // 左下角实心 1/4 圆（与弧形同心，0°→90°）；关机时同样淡显，与文字 off 一致
         let dotRadius = max(1.5, outerR * 0.2)
-        color.setFill()
+        (poweredOn ? color : color.withAlphaComponent(0.28)).setFill()
         let dot = NSBezierPath()
         dot.move(to: apex)
         dot.appendArc(withCenter: apex, radius: dotRadius, startAngle: 0, endAngle: 90)
