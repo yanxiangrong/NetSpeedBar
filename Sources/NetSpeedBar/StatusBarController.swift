@@ -182,40 +182,48 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 switch id {
                 case "network":
                     networkStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                    networkStatusItem?.autosaveName = "NetSpeedBar.network"
                     networkStatusItem?.menu = networkMenu
                 case "cpu":
                     if settings.showCPU {
                         cpuStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                        cpuStatusItem?.autosaveName = "NetSpeedBar.cpu"
                         cpuStatusItem?.menu = cpuMenu
                     }
                 case "power":
                     if powerVisible {
                         powerStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                        powerStatusItem?.autosaveName = "NetSpeedBar.power"
                         powerStatusItem?.menu = powerMenu
                     }
                 case "clock":
                     if clockVisible {
                         clockStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                        clockStatusItem?.autosaveName = "NetSpeedBar.clock"
                         clockStatusItem?.menu = clockMenu
                     }
                 case "wifi":
                     if wifiVisible {
                         wifiStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                        wifiStatusItem?.autosaveName = "NetSpeedBar.wifi"
                         wifiStatusItem?.menu = wifiMenu
                     }
                 case "volume":
                     if volumeVisible {
                         volumeStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                        volumeStatusItem?.autosaveName = "NetSpeedBar.volume"
                         volumeStatusItem?.menu = volumeMenu
                     }
                 case "proxy":
                     if proxyVisible {
                         proxyStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                        proxyStatusItem?.autosaveName = "NetSpeedBar.proxy"
                         proxyStatusItem?.menu = proxyMenu
                     }
                 case "ime":
                     if imeVisible {
                         imeStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                        imeStatusItem?.autosaveName = "NetSpeedBar.ime"
                         imeStatusItem?.menu = imeMenu
                     }
                 default: break
@@ -223,6 +231,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
         } else {
             mainStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            mainStatusItem?.autosaveName = "NetSpeedBar.main"
             mainStatusItem?.menu = combinedMenu
         }
     }
