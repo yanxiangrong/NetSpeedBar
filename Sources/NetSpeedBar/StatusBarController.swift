@@ -317,21 +317,53 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Timers
 
-    private static let sampleInterval: Double = 0.25
+    // 闪烁开启时的基础采样周期：需要较细粒度以驱动闪烁频率平滑。
+    private static let blinkSampleInterval: Double = 0.25
     private static let blinkTickInterval: Double = 1.0 / 30.0
     private static let smoothingFactor: Double = 0.15
+
+    // 实际采样周期。闪烁开启时固定为 blinkSampleInterval；关闭时与各组件的刷新间隔同步
+    // （取活跃组件间隔的最大公约数），避免空闲时无谓的高频采样与重绘。
+    private var sampleInterval: Double = blinkSampleInterval
+
+    /// 计算与当前活跃组件刷新间隔同步的基础采样周期。
+    /// 所有可选间隔都是 0.25 的整数倍，故用 0.25 为单位求最大公约数可无损同步，
+    /// 各组件抽取倍数（everyN）仍为精确整数。
+    private func computeSampleInterval() -> Double {
+        // 闪烁需要细粒度采样来平滑更新闪烁频率
+        if Settings.shared.blinkActive { return Self.blinkSampleInterval }
+
+        let settings = Settings.shared
+        // 以 0.25s 为单位（tick）收集各活跃组件所需的刷新周期
+        let unit = 0.25
+        func ticks(_ seconds: Double) -> Int { max(1, Int((seconds / unit).rounded())) }
+
+        var intervals: [Int] = [ticks(settings.updateInterval)] // 网络始终显示
+        if settings.showCPU { intervals.append(ticks(settings.cpuUpdateInterval)) }
+        if powerVisible { intervals.append(ticks(settings.powerUpdateInterval)) }
+        if clockVisible {
+            let needsFastClock = settings.clockShowSeconds || settings.clockFlashSeparator
+            intervals.append(ticks(needsFastClock ? 0.5 : 1.0))
+        }
+        if imeVisible { intervals.append(ticks(0.5)) }
+
+        func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
+        let g = intervals.reduce(intervals.first ?? 1) { gcd($0, $1) }
+        return Double(max(1, g)) * unit
+    }
 
     private func startTimer() {
         previousSnapshot = NetworkMonitor.snapshot()
         initCPUSnapshots()
-        displayEveryN = max(1, Int(Settings.shared.updateInterval / Self.sampleInterval))
-        cpuDisplayEveryN = max(1, Int(Settings.shared.cpuUpdateInterval / Self.sampleInterval))
-        powerDisplayEveryN = max(1, Int(Settings.shared.powerUpdateInterval / Self.sampleInterval))
+        sampleInterval = computeSampleInterval()
+        displayEveryN = max(1, Int(Settings.shared.updateInterval / sampleInterval))
+        cpuDisplayEveryN = max(1, Int(Settings.shared.cpuUpdateInterval / sampleInterval))
+        powerDisplayEveryN = max(1, Int(Settings.shared.powerUpdateInterval / sampleInterval))
         // 让第一次 tick 就触发 CPU 采样显示，不用等满一个完整间隔
         tickCount = displayEveryN
         cpuTickCount = cpuDisplayEveryN
         powerTickCount = powerDisplayEveryN
-        timer = Timer.scheduledTimer(withTimeInterval: Self.sampleInterval, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: sampleInterval, repeats: true) { [weak self] _ in
             self?.update()
         }
     }
@@ -420,7 +452,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
             // 低电量模式状态低频刷新（约每 10s）
             lowPowerTickCount += 1
-            if lowPowerTickCount >= max(1, Int(10.0 / Self.sampleInterval)) {
+            if lowPowerTickCount >= max(1, Int(10.0 / sampleInterval)) {
                 lowPowerTickCount = 0
                 lowPowerModeOn = PowerMonitor.isLowPowerMode()
             }
@@ -434,7 +466,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if clockVisible {
             clockTickCount += 1
             let needsFastClock = settings.clockShowSeconds || settings.clockFlashSeparator
-            let clockEveryN = needsFastClock ? max(1, Int(0.5 / Self.sampleInterval)) : max(1, Int(1.0 / Self.sampleInterval))
+            let clockEveryN = needsFastClock ? max(1, Int(0.5 / sampleInterval)) : max(1, Int(1.0 / sampleInterval))
             if clockTickCount >= clockEveryN {
                 clockTickCount = 0
                 if settings.clockFlashSeparator { clockFlashOn.toggle() } else { clockFlashOn = false }
@@ -447,7 +479,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         var updateIME = false
         if imeVisible {
             imeTickCount += 1
-            if imeTickCount >= max(1, Int(0.5 / Self.sampleInterval)) {
+            if imeTickCount >= max(1, Int(0.5 / sampleInterval)) {
                 imeTickCount = 0
                 let latest = IMEMonitor.snapshot()
                 if latest?.id != latestIMESample?.id {
@@ -2071,9 +2103,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             coreGridConfigured = false
         }
 
-        displayEveryN = max(1, Int(settings.updateInterval / Self.sampleInterval))
-        cpuDisplayEveryN = max(1, Int(settings.cpuUpdateInterval / Self.sampleInterval))
-        powerDisplayEveryN = max(1, Int(settings.powerUpdateInterval / Self.sampleInterval))
+        // 重算基础采样周期：闪烁开启时细粒度，关闭时与组件刷新同步。
+        // 若周期变化，重建采样定时器（否则沿用旧频率，无法生效）。
+        let newSampleInterval = computeSampleInterval()
+        if abs(newSampleInterval - sampleInterval) > 1e-6 {
+            sampleInterval = newSampleInterval
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: sampleInterval, repeats: true) { [weak self] _ in
+                self?.update()
+            }
+        }
+
+        displayEveryN = max(1, Int(settings.updateInterval / sampleInterval))
+        cpuDisplayEveryN = max(1, Int(settings.cpuUpdateInterval / sampleInterval))
+        powerDisplayEveryN = max(1, Int(settings.powerUpdateInterval / sampleInterval))
 
         if settings.blinkActive {
             startBlinkTimer()

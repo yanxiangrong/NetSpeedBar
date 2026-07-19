@@ -103,6 +103,13 @@ final class NetworkSettingsView: NSView {
         blinkSpeedRow.addArrangedSubview(blinkSpeedPopup)
         stack.addArrangedSubview(blinkSpeedRow)
 
+        let blinkNote = NSTextField(wrappingLabelWithString: L("Blinking redraws the menu bar up to 30 times per second while traffic is active, which increases CPU usage and battery drain. Turn it off to save power."))
+        blinkNote.isEditable = false
+        blinkNote.textColor = .secondaryLabelColor
+        blinkNote.font = .systemFont(ofSize: 11)
+        blinkNote.preferredMaxLayoutWidth = 400
+        stack.addArrangedSubview(blinkNote)
+
         // Layout
         let layoutRow = makeRow(L("Layout:"))
         layoutSegment = NSSegmentedControl(labels: [L("Vertical"), L("Horizontal")], trackingMode: .selectOne, target: self, action: #selector(layoutChanged))

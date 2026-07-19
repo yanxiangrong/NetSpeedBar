@@ -92,6 +92,7 @@ enum L10n {
         "Blink on activity": "活动时闪烁",
         "Blink when active": "活动时闪烁",
         "Blink Speed:": "闪烁速度：",
+        "Blinking redraws the menu bar up to 30 times per second while traffic is active, which increases CPU usage and battery drain. Turn it off to save power.": "闪烁在有流量时每秒最多重绘菜单栏 30 次，会增加 CPU 占用和耗电。关闭可省电。",
         "Vertical": "垂直",
         "Horizontal": "水平",
         "Update Interval:": "刷新间隔：",
