@@ -37,9 +37,10 @@ enum BatteryEdgeStyle: Int, CaseIterable {
 /// 充电器图标样式
 enum ChargingIconStyle: Int, CaseIterable {
     case bolt = 0       // 竖向闪电（默认，经典）
-    case boltH = 1      // 横向闪电（Water-drop 风格）
-    case plug = 2       // 插头（Windows 风格）
-    case none = 3       // 不显示充电图标
+    case boltH = 1      // 横向闪电
+    case plug = 2       // 插头侧视图
+    case plugFront = 3  // 插头正面视图（Windows 风格）
+    case none = 4       // 不显示充电图标
 }
 
 /// 输入法菜单栏图标样式：与系统一致 或 我们自定义的缩写

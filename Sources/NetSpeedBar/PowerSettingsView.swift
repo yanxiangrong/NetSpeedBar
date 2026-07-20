@@ -94,7 +94,7 @@ final class PowerSettingsView: NSView {
         // 充电图标样式
         let chargingIconRow = makeRow(L("Charging Icon:"))
         chargingIconSegment = NSSegmentedControl(
-            labels: ["⚡ " + L("Bolt"), "⚡ " + L("Bolt H"), "🔌 " + L("Plug"), L("None")],
+            labels: ["⚡ " + L("Bolt"), "⚡ " + L("Bolt H"), L("Plug Side"), L("Plug Front"), L("None")],
             trackingMode: .selectOne, target: self, action: #selector(chargingIconChanged))
         chargingIconRow.addArrangedSubview(chargingIconSegment)
         stack.addArrangedSubview(chargingIconRow)
@@ -289,6 +289,7 @@ final class PowerSettingsView: NSView {
 
     @objc private func chargingIconChanged() {
         Settings.shared.chargingIconStyle = ChargingIconStyle(rawValue: chargingIconSegment.selectedSegment) ?? .bolt
+        updateEnabled()
     }
 
     @objc private func colorLowChanged() {

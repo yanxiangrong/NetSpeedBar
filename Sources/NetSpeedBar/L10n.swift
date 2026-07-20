@@ -100,6 +100,9 @@ enum L10n {
         // CPU
         "Show CPU in Menu Bar": "在菜单栏显示 CPU",
         "Show CPU Usage in Menu Bar": "在菜单栏显示 CPU 使用率",
+        "Usage:": "使用率：",
+        "Cores:": "核心数：",
+        "Per-core avg.": "单核均值",
         "Display Mode:": "显示模式：",
         "Core Grid": "核心网格",
         "Percentage": "百分比",

@@ -1,5 +1,6 @@
 import AppKit
 import CoreAudio
+import IOKit.ps
 
 final class StatusBarController: NSObject, NSMenuDelegate {
 
@@ -65,6 +66,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var displayPowerAdapterConnected: Bool = false
     private var latestPowerSample: PowerSample?
     private var powerHasBattery: Bool = PowerMonitor.hasBattery
+    private var powerSourceRunLoop: CFRunLoopSource?
     /// 缓存的低电量模式状态（低频轮询更新，用于电池填充变橙）
     private var lowPowerModeOn: Bool = false
     private var lowPowerTickCount: Int = 0
@@ -116,6 +118,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             self, selector: #selector(settingsChanged),
             name: .settingsDidChange, object: nil
         )
+
+        setupPowerSourceNotification()
     }
 
     deinit {
@@ -126,6 +130,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         wifiEventMonitor?.stop()
         if let token = imeObserver { IMEMonitor.removeObserver(token) }
         NotificationCenter.default.removeObserver(self)
+        if let src = powerSourceRunLoop {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .defaultMode)
+        }
     }
 
     // MARK: - Status Items
@@ -314,6 +321,37 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
 
+
+    /// 注册 IOKit 电源状态通知：充电器插拔时立即刷新充电图标
+    private func setupPowerSourceNotification() {
+        // 移除旧的监听
+        if let src = powerSourceRunLoop {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .defaultMode)
+            powerSourceRunLoop = nil
+        }
+        guard powerHasBattery else { return }
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let src = IOPSNotificationCreateRunLoopSource({ ctx in
+            guard let ctx = ctx else { return }
+            let controller = Unmanaged<StatusBarController>.fromOpaque(ctx).takeUnretainedValue()
+            controller.onPowerSourceChanged()
+        }, context)
+
+        if let src = src {
+            powerSourceRunLoop = src.takeRetainedValue()
+            CFRunLoopAddSource(CFRunLoopGetMain(), powerSourceRunLoop, .defaultMode)
+        }
+    }
+
+    private func onPowerSourceChanged() {
+        guard powerVisible, let sample = PowerMonitor.snapshot() else { return }
+        latestPowerSample = sample
+        displayPowerCharging = sample.isCharging
+        displayPowerAdapterConnected = sample.isAdapterConnected
+        displayPowerPercentage = sample.percentage
+        renderStatusBar()
+    }
 
     // MARK: - Timers
 
@@ -1056,10 +1094,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         guard displayPowerAdapterConnected else { return 0 }
         let style = Settings.shared.chargingIconStyle
         switch style {
-        case .none: return 0
-        case .bolt:  return round(height * 0.62) + 2
-        case .boltH: return round(height * 1.1) + 2   // 横向：宽大于高
-        case .plug:  return round(height * 0.75) + 2
+        case .none:      return 0
+        case .bolt:      return round(height * 0.62) + 2
+        case .boltH:     return round(height * 1.1) + 2
+        case .plug:      return round(height * 0.75) + 2
+        case .plugFront: return round(height * 0.7) + 2
         }
     }
 
@@ -1125,13 +1164,38 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         NSBezierPath(rect: NSRect(x: connX, y: connY, width: connW, height: connH)).fill()
     }
 
+    /// 插头正面视图（Windows 风格：主体在上，两脚向下伸出）
+    private func drawPlugFrontIcon(in rect: NSRect, color: NSColor) {
+        let w = rect.width; let h = rect.height
+        let x = rect.minX; let y = rect.minY
+        color.setFill()
+
+        // 主体：圆角矩形，占上方约55%高度
+        let bodyH = round(h * 0.55)
+        let bodyW = w
+        let bodyY = y + h - bodyH
+        let radius = max(1, round(h * 0.10))
+        NSBezierPath(roundedRect: NSRect(x: x, y: bodyY, width: bodyW, height: bodyH),
+                     xRadius: radius, yRadius: radius).fill()
+
+        // 两根插脚：从主体底部向下伸出，左右各一
+        let pinW = max(1, round(w * 0.22))
+        let pinH = round(h * 0.38)
+        let pinGap = round(w * 0.18)
+        let pin1X = x + w / 2 - pinGap / 2 - pinW
+        let pin2X = x + w / 2 + pinGap / 2
+        NSBezierPath(rect: NSRect(x: pin1X, y: y, width: pinW, height: pinH)).fill()
+        NSBezierPath(rect: NSRect(x: pin2X, y: y, width: pinW, height: pinH)).fill()
+    }
+
     /// 分发绘制充电图标
     private func drawChargingIcon(in rect: NSRect, color: NSColor) {
         switch Settings.shared.chargingIconStyle {
-        case .none: break
-        case .bolt:  drawBoltVertical(in: rect, color: color)
-        case .boltH: drawBoltHorizontal(in: rect, color: color)
-        case .plug:  drawPlugIcon(in: rect, color: color)
+        case .none:      break
+        case .bolt:      drawBoltVertical(in: rect, color: color)
+        case .boltH:     drawBoltHorizontal(in: rect, color: color)
+        case .plug:      drawPlugIcon(in: rect, color: color)
+        case .plugFront: drawPlugFrontIcon(in: rect, color: color)
         }
     }
 
@@ -1241,6 +1305,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             case .plug:
                 let plugW = round(height * 0.7)
                 let plugH = round(height * 0.85)
+                iconRect = NSRect(x: iconX, y: origin.y + (height - plugH) / 2, width: plugW, height: plugH)
+            case .plugFront:
+                let plugW = round(height * 0.65)
+                let plugH = round(height * 0.92)
                 iconRect = NSRect(x: iconX, y: origin.y + (height - plugH) / 2, width: plugW, height: plugH)
             case .none:
                 iconRect = .zero
@@ -2334,16 +2402,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func buildCPUSection(_ menu: NSMenu, showHeader: Bool) {
         if showHeader { menu.addItem(disabledItem("CPU", font: menuHeaderFont)); menu.addItem(.separator()) }
-        menu.addItem(disabledItem("Usage:  \(CPUFormatter.formatCPU(displayCPUUsage))"))
         let topo = CPUMonitor.topology
-        if CPUMonitor.hasHeterogeneousCores {
-            menu.addItem(disabledItem("Cores:  \(topo.pCoreCount)P + \(topo.eCoreCount)E"))
+        // 显示用量：coreGrid 模式从 per-core 均值计算，percentage 模式直接用 displayCPUUsage
+        let usageValue: Double
+        if Settings.shared.cpuDisplayMode == .coreGrid && !displayPerCoreUsage.isEmpty {
+            usageValue = displayPerCoreUsage.reduce(0, +) / Double(displayPerCoreUsage.count)
         } else {
-            menu.addItem(disabledItem("Cores:  \(topo.pCoreCount + topo.eCoreCount)"))
+            usageValue = displayCPUUsage
+        }
+        menu.addItem(disabledItem("\(L("Usage:")):  \(CPUFormatter.formatCPU(usageValue))"))
+        if CPUMonitor.hasHeterogeneousCores {
+            menu.addItem(disabledItem("\(L("Cores:")):  \(topo.pCoreCount)P + \(topo.eCoreCount)E"))
+        } else {
+            menu.addItem(disabledItem("\(L("Cores:")):  \(topo.pCoreCount + topo.eCoreCount)"))
         }
         if !displayPerCoreUsage.isEmpty {
             let avg = displayPerCoreUsage.reduce(0, +) / Double(displayPerCoreUsage.count)
-            menu.addItem(disabledItem("Per-core avg:  \(CPUFormatter.formatCPU(avg))"))
+            menu.addItem(disabledItem("\(L("Per-core avg.")):  \(CPUFormatter.formatCPU(avg))"))
         }
     }
 
