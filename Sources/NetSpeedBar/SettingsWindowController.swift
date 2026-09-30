@@ -2,6 +2,9 @@ import AppKit
 
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
+    /// 内容宽度。统一区块 + 预览框后比旧版宽一些
+    static let contentWidth: CGFloat = 620
+
     private static var instance: SettingsWindowController?
 
     private var generalView: GeneralSettingsView!
@@ -31,7 +34,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 300),
+            contentRect: NSRect(x: 0, y: 0, width: SettingsWindowController.contentWidth, height: 300),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -113,7 +116,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         // 先固定内容宽度再测量高度：含自动换行文字的视图在宽度未定时 fittingSize 高度会算错。
         // 关键：measure 前必须关闭 translatesAutoresizingMaskIntoConstraints，
         // 否则零尺寸 frame 生成的必需约束会把 fittingSize 高度压成 0，导致内容被截断。
-        let targetWidth: CGFloat = 640
+        let targetWidth: CGFloat = Self.contentWidth
         newView.translatesAutoresizingMaskIntoConstraints = false
         let widthConstraint = newView.widthAnchor.constraint(equalToConstant: targetWidth)
         widthConstraint.isActive = true

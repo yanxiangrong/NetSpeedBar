@@ -1,126 +1,92 @@
 import AppKit
 
-final class IMESettingsView: NSView {
+final class IMESettingsView: SettingsFormView {
 
     private var showCheckbox: NSButton!
     private var showLabelCheckbox: NSButton!
     private var iconStyleSegment: NSSegmentedControl!
+    private var currentLabel: NSTextField!
     private var fontPopup: NSPopUpButton!
     private var sizePopup: NSPopUpButton!
-    private var currentLabel: NSTextField!
-
     private var availableFonts: [String] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setup()
-        loadSettings()
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshFromSettings), name: .settingsDidChange, object: nil)
+        reloadFromSettings()
     }
 
-    required init?(coder: NSCoder) { fatalError() }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
-    deinit { NotificationCenter.default.removeObserver(self) }
+    // MARK: - Setup
 
     private func setup() {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        // 显示开关 + 能力（当前输入法）
+        showCheckbox = makeCheckbox(L("Show Input Source in Menu Bar"), target: self, action: #selector(showChanged))
+        currentLabel = makeLabel("—")
+        addSection(title: L("General"), rows: [
+            showCheckbox,
+            makeRow(L("Current:"), control: currentLabel),
         ])
 
-        showCheckbox = NSButton(checkboxWithTitle: L("Show Input Source in Menu Bar"), target: self, action: #selector(showChanged))
-        stack.addArrangedSubview(showCheckbox)
+        // 内容样式
+        showLabelCheckbox = makeCheckbox(L("Show input source name"), target: self, action: #selector(showLabelChanged))
+        iconStyleSegment = makeSegmented(
+            [L("System Icon"), L("Custom")],
+            target: self,
+            action: #selector(iconStyleChanged)
+        )
+        let note = makeNote(L("Input source switches instantly on system events. Click the menu-bar item to cycle input sources."))
 
-        showLabelCheckbox = NSButton(checkboxWithTitle: L("Show input source name"), target: self, action: #selector(showLabelChanged))
-        stack.addArrangedSubview(showLabelCheckbox)
+        addSection(title: L("Content"), rows: [
+            showLabelCheckbox,
+            makeRow(L("Icon Style:"), control: iconStyleSegment),
+            note,
+        ])
 
-        let iconStyleRow = makeRow(L("Icon Style:"))
-        iconStyleSegment = NSSegmentedControl(labels: [L("System Icon"), L("Custom")], trackingMode: .selectOne, target: self, action: #selector(iconStyleChanged))
-        iconStyleRow.addArrangedSubview(iconStyleSegment)
-        stack.addArrangedSubview(iconStyleRow)
+        // 字体
+        let font = makeFontRow(
+            target: self,
+            fontAction: #selector(fontChanged),
+            sizeAction: #selector(sizeChanged)
+        )
+        fontPopup = font.fontPopup
+        sizePopup = font.sizePopup
+        availableFonts = font.availableFonts
+        addSection(title: L("Appearance"), rows: [font.row])
 
-        let currentRow = makeRow(L("Current:"))
-        currentLabel = makeLabel("—")
-        currentRow.addArrangedSubview(currentLabel)
-        stack.addArrangedSubview(currentRow)
-
-        let note = NSTextField(wrappingLabelWithString: L("Input source switches instantly on system events. Click the menu-bar item to cycle input sources."))
-        note.isEditable = false
-        note.textColor = .secondaryLabelColor
-        note.preferredMaxLayoutWidth = 400
-        stack.addArrangedSubview(note)
-
-        let fontRow = makeRow(L("Font:"))
-        fontPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        availableFonts = []
-        fontPopup.addItem(withTitle: L("System Monospace"))
-        let monoFonts = (NSFontManager.shared.availableFontNames(with: .fixedPitchFontMask) ?? []).sorted()
-        var uniqueFamilies: [String] = []
-        for fontName in monoFonts {
-            if let font = NSFont(name: fontName, size: 12) {
-                let family = font.familyName ?? fontName
-                if !uniqueFamilies.contains(family) { uniqueFamilies.append(family) }
-            }
-        }
-        for family in uniqueFamilies { fontPopup.addItem(withTitle: family); availableFonts.append(family) }
-        fontPopup.target = self
-        fontPopup.action = #selector(fontChanged)
-        fontRow.addArrangedSubview(fontPopup)
-        fontRow.addArrangedSubview(makeLabel(L("Size:")))
-        sizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for size in Settings.fontSizeOptions { sizePopup.addItem(withTitle: "\(size)") }
-        sizePopup.target = self
-        sizePopup.action = #selector(sizeChanged)
-        fontRow.addArrangedSubview(sizePopup)
-        stack.addArrangedSubview(fontRow)
-
-        let restoreButton = NSButton(title: L("Restore Defaults"), target: self, action: #selector(restoreDefaults))
-        restoreButton.bezelStyle = .rounded
-        stack.addArrangedSubview(restoreButton)
+        addRestoreButton(action: #selector(restoreDefaults))
     }
 
-    private func makeRow(_ labelText: String) -> NSStackView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.spacing = 8
-        row.alignment = .centerY
-        row.addArrangedSubview(makeLabel(labelText))
-        return row
-    }
+    // MARK: - Settings
 
-    private func makeLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.isEditable = false
-        label.isBordered = false
-        label.backgroundColor = .clear
-        return label
-    }
-
-    private func loadSettings() {
+    override func loadSettings() {
         let s = Settings.shared
+
         showCheckbox.state = s.showIME ? .on : .off
         showLabelCheckbox.state = s.imeShowLabel ? .on : .off
         iconStyleSegment.selectedSegment = s.imeIconStyle.rawValue
         currentLabel.stringValue = IMEMonitor.snapshot()?.localizedName ?? "—"
 
-        if let name = s.imeFontName, let i = availableFonts.firstIndex(of: name) {
-            fontPopup.selectItem(at: i + 1)
-        } else {
-            fontPopup.selectItem(at: 0)
-        }
-        let sizeIdx = Settings.fontSizeOptions.firstIndex(of: Int(s.imeFontSize)) ?? 2
-        sizePopup.selectItem(at: sizeIdx)
+        selectFont(fontPopup, name: s.imeFontName, availableFonts: availableFonts)
+        selectFontSize(sizePopup, size: s.imeFontSize)
+
         updateEnabled()
     }
+
+    override func updatePreview() {
+        guard Settings.shared.showIME else {
+            setPreviewMessage(L("Not available"))
+            return
+        }
+        let sample = IMEMonitor.snapshot() ?? PreviewSamples.ime
+        let ctx = ComponentRenderer.IMEContext(sample: sample, systemIcon: IMEMonitor.currentIconImage())
+        setPreviewImage(ComponentRenderer.renderIME(ctx: ctx, menuBarHeight: PreviewLayout.menuBarHeight))
+    }
+
+    // MARK: - Dependent state
 
     private func updateEnabled() {
         let on = showCheckbox.state == .on
@@ -130,16 +96,37 @@ final class IMESettingsView: NSView {
         sizePopup.isEnabled = on
     }
 
-    @objc private func showChanged() { Settings.shared.showIME = showCheckbox.state == .on; updateEnabled() }
-    @objc private func showLabelChanged() { Settings.shared.imeShowLabel = showLabelCheckbox.state == .on }
-    @objc private func iconStyleChanged() { Settings.shared.imeIconStyle = IMEIconStyle(rawValue: iconStyleSegment.selectedSegment) ?? .custom }
+    // MARK: - Actions
+
+    @objc private func showChanged() {
+        Settings.shared.showIME = showCheckbox.state == .on
+        updateEnabled()
+        updatePreview()
+    }
+
+    @objc private func showLabelChanged() {
+        Settings.shared.imeShowLabel = showLabelCheckbox.state == .on
+        updatePreview()
+    }
+
+    @objc private func iconStyleChanged() {
+        Settings.shared.imeIconStyle = IMEIconStyle(rawValue: iconStyleSegment.selectedSegment) ?? .custom
+        updatePreview()
+    }
+
     @objc private func fontChanged() {
         let idx = fontPopup.indexOfSelectedItem
         Settings.shared.imeFontName = idx == 0 ? nil : availableFonts[idx - 1]
+        updatePreview()
     }
+
     @objc private func sizeChanged() {
         Settings.shared.imeFontSize = CGFloat(Settings.fontSizeOptions[sizePopup.indexOfSelectedItem])
+        updatePreview()
     }
-    @objc private func restoreDefaults() { Settings.shared.restoreIMEDefaults(); loadSettings() }
-    @objc private func refreshFromSettings() { loadSettings() }
+
+    @objc private func restoreDefaults() {
+        Settings.shared.restoreIMEDefaults()
+        reloadFromSettings()
+    }
 }

@@ -1,0 +1,1282 @@
+import AppKit
+
+/// 菜单栏组件的真实渲染实现。
+///
+/// 所有函数都是 `static`：样式全部读自 `Settings.shared`，动态数据（速率、样本值、
+/// 闪烁相位等）通过显式传入的 context 结构体提供。这样设置页可以用同一套渲染代码
+/// 渲染"预览"——只需喂入样例数据，而非直接复用 StatusBarController 的私有状态。
+enum ComponentRenderer {
+
+    // MARK: - Contexts
+
+    /// 网速组件的动态数据
+    struct NetworkContext {
+        var upSpeed: Double
+        var downSpeed: Double
+        /// 已应用闪烁后的上下行符号
+        var symbols: (up: String, down: String)
+    }
+
+    /// CPU 组件的动态数据
+    struct CPUContext {
+        /// 整体使用率 0...100
+        var usage: Double
+        /// 每核心使用率 0...100（仅 coreGrid 模式需要）
+        var perCoreUsage: [Double]
+    }
+
+    /// 电源组件的动态数据
+    struct PowerContext {
+        var watts: Double
+        var percentage: Int
+        var charging: Bool
+        var adapterConnected: Bool
+        var lowPowerMode: Bool
+    }
+
+    /// Wi-Fi 组件的动态数据
+    struct WiFiContext {
+        var sample: WiFiSample?
+    }
+
+    /// 音量组件的动态数据
+    struct VolumeContext {
+        var sample: VolumeSample?
+    }
+
+    /// 代理组件的动态数据
+    struct ProxyContext {
+        var status: ProxyStatus
+    }
+
+    /// 输入法组件的动态数据
+    struct IMEContext {
+        var sample: IMESample?
+        /// imeIconStyle == .system 时使用的系统图标
+        var systemIcon: NSImage?
+    }
+
+    // MARK: - Shared Text Layout
+
+    struct SpeedLine {
+        let symbol: String
+        let number: String
+        let unit: String
+    }
+
+    private struct Segment {
+        let text: String
+        let width: CGFloat
+        let attrs: [NSAttributedString.Key: Any]
+        let yAdjust: CGFloat
+    }
+
+    private static var componentGap: CGFloat { Settings.shared.componentGap }
+
+    private static func measureSpeedLine(_ line: SpeedLine, attrs: [NSAttributedString.Key: Any], unitAttrs: [NSAttributedString.Key: Any]? = nil) -> (symW: CGFloat, numW: CGFloat, unitW: CGFloat) {
+        let uAttrs = unitAttrs ?? attrs
+        let symW = line.symbol.isEmpty ? 0 : (line.symbol as NSString).size(withAttributes: attrs).width
+        let numW = (line.number as NSString).size(withAttributes: attrs).width
+        let unitW = (line.unit as NSString).size(withAttributes: uAttrs).width
+        return (symW, numW, unitW)
+    }
+
+    /// 单位相对数字的基线对齐偏移：单位字号较小时抬高，使基线与数字对齐。
+    private static func unitBaselineOffset(attrs: [NSAttributedString.Key: Any], unitAttrs: [NSAttributedString.Key: Any]?) -> CGFloat {
+        guard let unitAttrs = unitAttrs,
+              let numFont = attrs[.font] as? NSFont,
+              let unitFont = unitAttrs[.font] as? NSFont else { return 0 }
+        return unitFont.descender - numFont.descender
+    }
+
+    private static func drawSpeedLine(_ line: SpeedLine, at y: CGFloat, symColW: CGFloat, numColW: CGFloat, unitColW: CGFloat, baseX: CGFloat, attrs: [NSAttributedString.Key: Any], unitAttrs: [NSAttributedString.Key: Any]? = nil) {
+        let symGap = componentGap
+        let unitGap = Settings.shared.unitGap
+        let uAttrs = unitAttrs ?? attrs
+        let unitY = y + unitBaselineOffset(attrs: attrs, unitAttrs: unitAttrs)
+        var x = baseX
+
+        if !line.symbol.isEmpty {
+            let symW = (line.symbol as NSString).size(withAttributes: attrs).width
+            (line.symbol as NSString).draw(at: NSPoint(x: x + (symColW - symW), y: y), withAttributes: attrs)
+            x += symColW + symGap
+        }
+
+        let numW = (line.number as NSString).size(withAttributes: attrs).width
+        (line.number as NSString).draw(at: NSPoint(x: x + (numColW - numW), y: y), withAttributes: attrs)
+        x += numColW + unitGap
+
+        let unitW = (line.unit as NSString).size(withAttributes: uAttrs).width
+        (line.unit as NSString).draw(at: NSPoint(x: x + (unitColW - unitW), y: unitY), withAttributes: uAttrs)
+    }
+
+    private static func appendSpeedSegments(symbol: String, number: String, unit: String, attrs: [NSAttributedString.Key: Any], unitAttrs: [NSAttributedString.Key: Any], symGap: CGFloat, unitGap: CGFloat, into segments: inout [Segment]) {
+        if !symbol.isEmpty {
+            let symW = (symbol as NSString).size(withAttributes: attrs).width
+            segments.append(Segment(text: symbol, width: symW, attrs: attrs, yAdjust: 0))
+            segments.append(Segment(text: "", width: symGap, attrs: attrs, yAdjust: 0))
+        }
+        let numW = (number as NSString).size(withAttributes: attrs).width
+        segments.append(Segment(text: number, width: numW, attrs: attrs, yAdjust: 0))
+        segments.append(Segment(text: "", width: unitGap, attrs: attrs, yAdjust: 0))
+        let unitW = (unit as NSString).size(withAttributes: unitAttrs).width
+        let yAdj = unitBaselineOffset(attrs: attrs, unitAttrs: unitAttrs)
+        segments.append(Segment(text: unit, width: unitW, attrs: unitAttrs, yAdjust: yAdj))
+    }
+
+    private static func renderSegmentsImage(_ segments: [Segment], attrs: [NSAttributedString.Key: Any], menuBarHeight: CGFloat) -> NSImage {
+        let totalWidth = segments.reduce(CGFloat(0)) { $0 + $1.width }
+        let textHeight = ("X" as NSString).size(withAttributes: attrs).height
+        let yOffset = (menuBarHeight - textHeight) / 2
+
+        return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+            var x: CGFloat = 0
+            for seg in segments {
+                if !seg.text.isEmpty {
+                    (seg.text as NSString).draw(at: NSPoint(x: x, y: yOffset + seg.yAdjust), withAttributes: seg.attrs)
+                }
+                x += seg.width
+            }
+            return true
+        }
+    }
+
+    // MARK: - Network
+
+    static func renderNetwork(ctx: NetworkContext, menuBarHeight: CGFloat) -> NSImage {
+        let lineHeight = Settings.shared.fontSize + 2
+        if Settings.shared.networkLayoutStyle == .horizontal {
+            return renderNetworkHorizontal(ctx: ctx, menuBarHeight: menuBarHeight)
+        } else {
+            return renderNetworkVertical(ctx: ctx, menuBarHeight: menuBarHeight, lineHeight: lineHeight)
+        }
+    }
+
+    private static func renderNetworkVertical(ctx: NetworkContext, menuBarHeight: CGFloat, lineHeight: CGFloat) -> NSImage {
+        let settings = Settings.shared
+        let font = settings.resolvedFont
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.controlTextColor,
+        ]
+        let unitAttrs = networkUnitAttrs(base: attrs)
+        let symGap = componentGap
+        let unitGap = settings.unitGap
+        let upComp = SpeedFormatter.paddedSpeedComponents(ctx.upSpeed, decimals: settings.networkDecimals, intDigits: settings.networkIntDigits)
+        let downComp = SpeedFormatter.paddedSpeedComponents(ctx.downSpeed, decimals: settings.networkDecimals, intDigits: settings.networkIntDigits)
+
+        let upLine = SpeedLine(symbol: ctx.symbols.up, number: upComp.number, unit: upComp.unit)
+        let downLine = SpeedLine(symbol: ctx.symbols.down, number: downComp.number, unit: downComp.unit)
+
+        let upM = measureSpeedLine(upLine, attrs: attrs, unitAttrs: unitAttrs)
+        let downM = measureSpeedLine(downLine, attrs: attrs, unitAttrs: unitAttrs)
+
+        let symColW = max(upM.symW, downM.symW)
+        let numColW = max(upM.numW, downM.numW)
+        let unitColW = max(upM.unitW, downM.unitW)
+
+        let hasSymbol = symColW > 0
+        let netWidth = (hasSymbol ? symColW + symGap : 0) + numColW + unitGap + unitColW
+
+        let totalTextHeight = lineHeight * 2
+        let topPadding = (menuBarHeight - totalTextHeight) / 2
+
+        return NSImage(size: NSSize(width: ceil(netWidth), height: menuBarHeight), flipped: false) { _ in
+            drawSpeedLine(upLine, at: topPadding + lineHeight, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
+            drawSpeedLine(downLine, at: topPadding, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
+            return true
+        }
+    }
+
+    private static func renderNetworkHorizontal(ctx: NetworkContext, menuBarHeight: CGFloat) -> NSImage {
+        let settings = Settings.shared
+        let font = settings.resolvedFont
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.controlTextColor,
+        ]
+        let unitAttrs = networkUnitAttrs(base: attrs)
+        let symGap = componentGap
+        let unitGap = settings.unitGap
+        let upComp = SpeedFormatter.paddedSpeedComponents(ctx.upSpeed, decimals: settings.networkDecimals, intDigits: settings.networkIntDigits)
+        let downComp = SpeedFormatter.paddedSpeedComponents(ctx.downSpeed, decimals: settings.networkDecimals, intDigits: settings.networkIntDigits)
+
+        var segments: [Segment] = []
+        appendSpeedSegments(symbol: ctx.symbols.up, number: upComp.number, unit: upComp.unit, attrs: attrs, unitAttrs: unitAttrs, symGap: symGap, unitGap: unitGap, into: &segments)
+        segments.append(Segment(text: "", width: 8, attrs: attrs, yAdjust: 0))
+        appendSpeedSegments(symbol: ctx.symbols.down, number: downComp.number, unit: downComp.unit, attrs: attrs, unitAttrs: unitAttrs, symGap: symGap, unitGap: unitGap, into: &segments)
+
+        return renderSegmentsImage(segments, attrs: attrs, menuBarHeight: menuBarHeight)
+    }
+
+    /// 网速单位属性（含单位字体）。若单位字号跟随数字则返回 base。
+    private static func networkUnitAttrs(base: [NSAttributedString.Key: Any]) -> [NSAttributedString.Key: Any] {
+        var a = base
+        a[.font] = Settings.shared.resolvedNetworkUnitFont
+        return a
+    }
+
+    // MARK: - CPU
+
+    /// 百分比模式渲染。coreGrid 模式由 CoreGridView 实时叠加，不走此处。
+    static func renderCPU(ctx: CPUContext, menuBarHeight: CGFloat) -> NSImage {
+        let settings = Settings.shared
+        let cpuFontSize = settings.cpuFontSize
+        let cpuLineHeight = cpuFontSize + 2
+        let cpuAttrs: [NSAttributedString.Key: Any] = [
+            .font: settings.resolvedCPUFont,
+            .foregroundColor: NSColor.controlTextColor,
+        ]
+
+        var unitAttrs = cpuAttrs
+        unitAttrs[.font] = settings.resolvedCPUUnitFont
+        let unitYAdj = unitBaselineOffset(attrs: cpuAttrs, unitAttrs: unitAttrs)
+
+        let cpuLine1 = "CPU"
+        let numText = formatNumber(min(ctx.usage, 100), decimals: settings.cpuDecimals, intDigits: settings.cpuIntDigits)
+        let unitText = "%"
+        let s1 = (cpuLine1 as NSString).size(withAttributes: cpuAttrs)
+        let numW = (numText as NSString).size(withAttributes: cpuAttrs).width
+        let unitW = (unitText as NSString).size(withAttributes: unitAttrs).width
+        let valueW = numW + unitW
+
+        if settings.cpuLayoutStyle == .vertical {
+            let cpuWidth = max(s1.width, valueW)
+            let totalTextHeight = cpuLineHeight * 2
+            let topPadding = (menuBarHeight - totalTextHeight) / 2
+            return NSImage(size: NSSize(width: ceil(cpuWidth), height: menuBarHeight), flipped: false) { _ in
+                let c1Point = NSPoint(x: cpuWidth - s1.width, y: topPadding + cpuLineHeight)
+                (cpuLine1 as NSString).draw(at: c1Point, withAttributes: cpuAttrs)
+                let valX = cpuWidth - valueW
+                (numText as NSString).draw(at: NSPoint(x: valX, y: topPadding), withAttributes: cpuAttrs)
+                (unitText as NSString).draw(at: NSPoint(x: valX + numW, y: topPadding + unitYAdj), withAttributes: unitAttrs)
+                return true
+            }
+        } else {
+            let text = "CPU"
+            let gap = componentGap
+            let tw = (text as NSString).size(withAttributes: cpuAttrs).width
+            let totalWidth = tw + gap + valueW
+            let textHeight = ("X" as NSString).size(withAttributes: cpuAttrs).height
+            let yOffset = (menuBarHeight - textHeight) / 2
+            return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+                (text as NSString).draw(at: NSPoint(x: 0, y: yOffset), withAttributes: cpuAttrs)
+                (numText as NSString).draw(at: NSPoint(x: tw + gap, y: yOffset), withAttributes: cpuAttrs)
+                (unitText as NSString).draw(at: NSPoint(x: tw + gap + numW, y: yOffset + unitYAdj), withAttributes: unitAttrs)
+                return true
+            }
+        }
+    }
+
+    /// 核心网格方块布局。Core Grid 预览与菜单栏实时绘制共用。
+    ///
+    /// 菜单栏里由 CoreGridView 逐帧更新 CALayer；设置页预览用 `renderCoreGrid`
+    /// 把同一套布局一次性画进 NSImage。
+    static func coreGridLayout(coreCount: Int, menuBarHeight: CGFloat) -> (blocks: [BlockLayout], gridWidth: CGFloat, isGradient: Bool) {
+        let settings = Settings.shared
+        let rows = max(1, settings.coreGridRows)
+        let spacing: CGFloat = 1
+
+        let availableHeight = menuBarHeight - 2
+        let blockHeight = max(3, floor((availableHeight - CGFloat(rows - 1) * spacing) / CGFloat(rows)))
+
+        let topo = CPUMonitor.topology
+        let hetero = CPUMonitor.hasHeterogeneousCores && topo.pCoreCount + topo.eCoreCount == coreCount
+        let pBlockWidth = max(2, CGFloat(settings.cpuPCoreWidth))
+        let eBlockWidth = max(2, CGFloat(hetero ? settings.cpuECoreWidth : settings.cpuPCoreWidth))
+
+        let gridHeight = CGFloat(rows) * blockHeight + CGFloat(max(0, rows - 1)) * spacing
+        let topPadding = (menuBarHeight - gridHeight) / 2
+
+        var result: [BlockLayout] = []
+        var currentRow = 0
+        var colX: CGFloat = 0
+        var prevColWidth: CGFloat = 0
+
+        for i in 0..<coreCount {
+            let isECore = hetero && i >= topo.pCoreCount
+            let w = isECore ? eBlockWidth : pBlockWidth
+
+            if i > 0 && currentRow == 0 {
+                colX += prevColWidth + spacing
+            }
+
+            let y = topPadding + CGFloat(rows - 1 - currentRow) * (blockHeight + spacing)
+            result.append(BlockLayout(rect: CGRect(x: colX, y: y, width: w, height: blockHeight)))
+            prevColWidth = w
+
+            currentRow += 1
+            if currentRow >= rows {
+                currentRow = 0
+            }
+        }
+
+        let gridWidth = result.last.map { $0.rect.maxX } ?? 0
+        return (result, gridWidth, settings.coreColorStyle == .gradient)
+    }
+
+    /// 核心网格静态渲染，供设置页预览使用。
+    ///
+    /// 用 `coreGridLayout` 算出的同一套方块布局，配合样例每核负载一次性绘制；
+    /// 渐变/填充两种样式与 CoreGridView 保持一致。
+    static func renderCoreGrid(ctx: CPUContext, menuBarHeight: CGFloat) -> NSImage? {
+        let coreCount = ctx.perCoreUsage.count
+        guard coreCount > 0 else { return nil }
+
+        let (blocks, gridWidth, isGradient) = coreGridLayout(coreCount: coreCount, menuBarHeight: menuBarHeight)
+        let width = ceil(gridWidth)
+        let usages = ctx.perCoreUsage
+
+        return NSImage(size: NSSize(width: width, height: menuBarHeight), flipped: false) { _ in
+            for (i, block) in blocks.enumerated() {
+                let usage = min(max(usages[i], 0), 100) / 100.0
+                let rect = block.rect
+
+                if isGradient {
+                    NSColor(hue: CGFloat((1.0 - usage) * 120.0 / 360.0),
+                            saturation: 0.85, brightness: 0.9, alpha: 1.0)
+                        .setFill()
+                    NSBezierPath(rect: rect).fill()
+                } else {
+                    let border = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5))
+                    border.lineWidth = 1
+                    NSColor.controlTextColor.withAlphaComponent(0.3).setStroke()
+                    border.stroke()
+
+                    let innerHeight = rect.height - 2
+                    let fillH = usage > 0 ? max(1, innerHeight * CGFloat(usage)) : 0
+                    guard fillH > 0 else { continue }
+                    NSColor.controlTextColor.setFill()
+                    NSBezierPath(rect: NSRect(x: rect.minX + 1, y: rect.minY + 1,
+                                              width: rect.width - 2, height: fillH)).fill()
+                }
+            }
+            return true
+        }
+    }
+
+    // MARK: - Power
+
+    /// 电池进度条总宽度，用于布局测量
+    private static func batteryGlyphWidth(height: CGFloat, adapterConnected: Bool) -> CGFloat {
+        let body = round(height * 3.2)
+        let terminal = Settings.shared.batteryShowTerminal ? round(height * 0.28) + 1 : 0
+        let iconW = chargingIconWidth(height: height, adapterConnected: adapterConnected)
+        return body + terminal + iconW
+    }
+
+    /// 充电图标预留宽度（含间隔），不显示则为 0
+    private static func chargingIconWidth(height: CGFloat, adapterConnected: Bool) -> CGFloat {
+        guard adapterConnected else { return 0 }
+        let style = Settings.shared.chargingIconStyle
+        switch style {
+        case .none:      return 0
+        case .bolt:      return round(height * 0.62) + 2
+        case .boltH:     return round(height * 1.1) + 2
+        case .plug:      return round(height * 0.75) + 2
+        case .plugFront: return round(height * 0.7) + 2
+        }
+    }
+
+    /// 竖向闪电符号
+    private static func drawBoltVertical(in rect: NSRect, color: NSColor) {
+        let w = rect.width; let h = rect.height
+        let x = rect.minX; let y = rect.minY
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: x + w * 0.58, y: y + h))
+        path.line(to: NSPoint(x: x + w * 0.10, y: y + h * 0.52))
+        path.line(to: NSPoint(x: x + w * 0.44, y: y + h * 0.52))
+        path.line(to: NSPoint(x: x + w * 0.30, y: y))
+        path.line(to: NSPoint(x: x + w * 0.90, y: y + h * 0.56))
+        path.line(to: NSPoint(x: x + w * 0.54, y: y + h * 0.56))
+        path.close()
+        color.setFill(); path.fill()
+    }
+
+    /// 横向闪电符号（旋转90°的闪电，左尖右宽）
+    private static func drawBoltHorizontal(in rect: NSRect, color: NSColor) {
+        let w = rect.width; let h = rect.height
+        let x = rect.minX; let y = rect.minY
+        // 镜像竖闪电的 x/y 坐标，做横向版本：左侧为尖端，右侧为宽端
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: x, y: y + h * 0.42))           // 左尖
+        path.line(to: NSPoint(x: x + w * 0.48, y: y + h * 0.90)) // 右上
+        path.line(to: NSPoint(x: x + w * 0.48, y: y + h * 0.56)) // 折回
+        path.line(to: NSPoint(x: x + w, y: y + h * 0.58))        // 右下宽端
+        path.line(to: NSPoint(x: x + w * 0.52, y: y + h * 0.10)) // 右上
+        path.line(to: NSPoint(x: x + w * 0.52, y: y + h * 0.44)) // 折回
+        path.close()
+        color.setFill(); path.fill()
+    }
+
+    /// 插头图标（矩形主体 + 两根插脚）
+    private static func drawPlugIcon(in rect: NSRect, color: NSColor) {
+        let w = rect.width; let h = rect.height
+        let x = rect.minX; let y = rect.minY
+        color.setFill()
+
+        // 插头主体（矩形，右侧）
+        let bodyW = w * 0.55
+        let bodyH = h * 0.7
+        let bodyX = x + w - bodyW
+        let bodyY = y + (h - bodyH) / 2
+        NSBezierPath(roundedRect: NSRect(x: bodyX, y: bodyY, width: bodyW, height: bodyH),
+                     xRadius: max(1, h * 0.08), yRadius: max(1, h * 0.08)).fill()
+
+        // 两根插脚（短矩形，从主体左侧伸出）
+        let pinW = w * 0.28
+        let pinH = h * 0.13
+        let pinGap = h * 0.22
+        let pinY1 = y + h / 2 + pinGap / 2
+        let pinY2 = y + h / 2 - pinGap / 2 - pinH
+        NSBezierPath(rect: NSRect(x: x, y: pinY1, width: pinW, height: pinH)).fill()
+        NSBezierPath(rect: NSRect(x: x, y: pinY2, width: pinW, height: pinH)).fill()
+
+        // 主体左侧到插脚的连接线（短横条）
+        let connW = w * 0.2
+        let connH = pinGap + pinH * 2
+        let connX = x + pinW
+        let connY = pinY2
+        NSBezierPath(rect: NSRect(x: connX, y: connY, width: connW, height: connH)).fill()
+    }
+
+    /// 插头正面视图（Windows 风格：主体在上，两脚向下伸出）
+    private static func drawPlugFrontIcon(in rect: NSRect, color: NSColor) {
+        let w = rect.width; let h = rect.height
+        let x = rect.minX; let y = rect.minY
+        color.setFill()
+
+        // 主体：圆角矩形，占上方约55%高度
+        let bodyH = round(h * 0.55)
+        let bodyW = w
+        let bodyY = y + h - bodyH
+        let radius = max(1, round(h * 0.10))
+        NSBezierPath(roundedRect: NSRect(x: x, y: bodyY, width: bodyW, height: bodyH),
+                     xRadius: radius, yRadius: radius).fill()
+
+        // 两根插脚：从主体底部向下伸出，左右各一
+        let pinW = max(1, round(w * 0.22))
+        let pinH = round(h * 0.38)
+        let pinGap = round(w * 0.18)
+        let pin1X = x + w / 2 - pinGap / 2 - pinW
+        let pin2X = x + w / 2 + pinGap / 2
+        NSBezierPath(rect: NSRect(x: pin1X, y: y, width: pinW, height: pinH)).fill()
+        NSBezierPath(rect: NSRect(x: pin2X, y: y, width: pinW, height: pinH)).fill()
+    }
+
+    /// 分发绘制充电图标
+    private static func drawChargingIcon(in rect: NSRect, color: NSColor) {
+        switch Settings.shared.chargingIconStyle {
+        case .none:      break
+        case .bolt:      drawBoltVertical(in: rect, color: color)
+        case .boltH:     drawBoltHorizontal(in: rect, color: color)
+        case .plug:      drawPlugIcon(in: rect, color: color)
+        case .plugFront: drawPlugFrontIcon(in: rect, color: color)
+        }
+    }
+
+    /// 绘制一个电量比例填充的进度条。
+    /// - color: 边框/充电图标颜色（模板前景色）
+    /// - fillColor: 电量填充颜色（低电量红 / 低电量模式橙 / 否则同 color）
+    private static func drawBatteryGlyph(at origin: CGPoint, height: CGFloat, percentage: Int, color: NSColor, fillColor: NSColor? = nil, adapterConnected: Bool) {
+        let settings = Settings.shared
+        let fill = fillColor ?? color
+        let lineWidth: CGFloat = 1
+        let slanted = settings.batteryEdgeStyle == .slanted
+        // 充电图标预留区（充电器接上才显示）
+        let iconReserve = chargingIconWidth(height: height, adapterConnected: adapterConnected)
+        let fullWidth = batteryGlyphWidth(height: height, adapterConnected: adapterConnected) - iconReserve
+
+        // 正极小方块尺寸
+        let showTerminal = settings.batteryShowTerminal
+        let terminalW = showTerminal ? round(height * 0.28) : 0
+        let terminalH = round(height * 0.4)
+        let radius: CGFloat = settings.batteryRoundedCorners ? max(1, round(height * 0.18)) : 0
+        // 斜切量：仅内部进度条右边缘倾斜，外框保持矩形
+        let slant: CGFloat = slanted ? max(2, round(height * 0.35)) : 0
+        // 主体矩形宽度只扣除正极方块，外框不因斜切外扩
+        let bodyWidth = fullWidth - (showTerminal ? terminalW + 1 : 0)
+
+        let barRect = NSRect(
+            x: origin.x + lineWidth / 2,
+            y: origin.y + lineWidth / 2,
+            width: bodyWidth - lineWidth,
+            height: height - lineWidth
+        )
+
+        // 边框路径：始终为矩形（斜切只影响内部进度条）
+        let border: NSBezierPath
+        if radius > 0 {
+            border = NSBezierPath(roundedRect: barRect, xRadius: radius, yRadius: radius)
+        } else {
+            border = NSBezierPath(rect: barRect)
+        }
+        border.lineWidth = lineWidth
+        color.setStroke()
+        border.stroke()
+
+        // 正极小方块（贴在电池主体右侧，垂直居中）
+        if showTerminal {
+            let termX = barRect.maxX + 1
+            let termRect = NSRect(
+                x: termX,
+                y: origin.y + (height - terminalH) / 2,
+                width: terminalW,
+                height: terminalH
+            )
+            color.setFill()
+            NSBezierPath(rect: termRect).fill()
+        }
+
+        // 内部按电量比例填充
+        let inset: CGFloat = lineWidth + 0.5
+        let fillMaxW = barRect.width - inset * 2
+        let pct = CGFloat(min(max(percentage, 0), 100)) / 100
+        let fillW = fillMaxW * pct
+        if fillW > 0.5 {
+            fill.setFill()
+            if slant > 0 {
+                // 斜切填充：右边缘倾斜，倾斜量随填充宽度线性缩放，且不越过外框内边缘
+                let x0 = barRect.minX + inset
+                let yb = barRect.minY + inset
+                let yt = barRect.maxY - inset
+                let localSlant = min(slant, fillMaxW - fillW) * pct
+                let p = NSBezierPath()
+                p.move(to: NSPoint(x: x0, y: yb))
+                p.line(to: NSPoint(x: x0 + fillW, y: yb))
+                p.line(to: NSPoint(x: x0 + fillW + localSlant, y: yt))
+                p.line(to: NSPoint(x: x0, y: yt))
+                p.close()
+                p.fill()
+            } else {
+                let fillRect = NSRect(
+                    x: barRect.minX + inset,
+                    y: barRect.minY + inset,
+                    width: fillW,
+                    height: barRect.height - inset * 2
+                )
+                let fillRadius = radius > 0 ? max(0, radius - inset) : 0
+                let fillPath = fillRadius > 0
+                    ? NSBezierPath(roundedRect: fillRect, xRadius: fillRadius, yRadius: fillRadius)
+                    : NSBezierPath(rect: fillRect)
+                fillPath.fill()
+            }
+        }
+
+        // 充电器接上时在电池图标右侧绘制充电图标
+        if adapterConnected && iconReserve > 0 {
+            let style = settings.chargingIconStyle
+            let iconGap: CGFloat = 2
+            let iconX = origin.x + fullWidth + iconGap
+            let iconRect: NSRect
+            switch style {
+            case .bolt:
+                let boltW = round(height * 0.55)
+                let boltH = round(height * 0.9)
+                iconRect = NSRect(x: iconX, y: origin.y + (height - boltH) / 2, width: boltW, height: boltH)
+            case .boltH:
+                let boltW = round(height * 1.05)
+                let boltH = round(height * 0.6)
+                iconRect = NSRect(x: iconX, y: origin.y + (height - boltH) / 2, width: boltW, height: boltH)
+            case .plug:
+                let plugW = round(height * 0.7)
+                let plugH = round(height * 0.85)
+                iconRect = NSRect(x: iconX, y: origin.y + (height - plugH) / 2, width: plugW, height: plugH)
+            case .plugFront:
+                let plugW = round(height * 0.65)
+                let plugH = round(height * 0.92)
+                iconRect = NSRect(x: iconX, y: origin.y + (height - plugH) / 2, width: plugW, height: plugH)
+            case .none:
+                iconRect = .zero
+            }
+            if style != .none {
+                drawChargingIcon(in: iconRect, color: color)
+            }
+        }
+    }
+
+    /// 根据电量、充电、低电量模式计算电池填充颜色；返回 nil 表示用模板前景色。
+    private static func batteryFillColor(ctx: PowerContext) -> NSColor? {
+        let settings = Settings.shared
+        if ctx.lowPowerMode {
+            return .systemOrange   // 低电量模式：橙色（与 macOS 一致）
+        }
+        if settings.batteryColorWhenLow && !ctx.charging && ctx.percentage <= 20 {
+            return .systemRed      // 电量低：红色（与 macOS 一致）
+        }
+        return nil
+    }
+
+    /// 返回图像与是否为模板图（着色电池时为 false）
+    static func renderPower(ctx: PowerContext, menuBarHeight: CGFloat) -> (image: NSImage, isTemplate: Bool) {
+        let settings = Settings.shared
+        let powerFont = settings.resolvedPowerFont
+        let powerFontSize = settings.powerFontSize
+        let powerLineHeight = powerFontSize + 2
+        let color = NSColor.controlTextColor
+        let symGap = settings.componentGap
+        let unitGap = settings.unitGap
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: powerFont,
+            .foregroundColor: color,
+        ]
+        var unitAttrs = attrs
+        unitAttrs[.font] = settings.resolvedPowerUnitFont
+        let unitYAdj = unitBaselineOffset(attrs: attrs, unitAttrs: unitAttrs)
+
+        // 第一行：符号 | 数字 | 单位（分列对齐，沿用网速风格）
+        // 电池模式：充电 = +，放电 = -，功率≈0 不显示符号
+        // 充电器/整机模式：只是输入/负载功率，不显示 +/- 符号
+        let symbol: String
+        if settings.powerMetric != .battery || ctx.watts < 0.05 {
+            symbol = ""
+        } else {
+            symbol = ctx.charging ? "+" : "-"
+        }
+        let pd = max(0, min(settings.powerDecimals, 3))
+        var number = formatNumber(ctx.watts, decimals: settings.powerDecimals, intDigits: settings.powerIntDigits)
+        // 优化：0 位小数 + ≥2 位整数时，若功率不为 0 但四舍五入显示为 0，改用 "<1" 表示微小功率
+        if settings.powerDecimals == 0, settings.powerIntDigits >= 2,
+           ctx.watts > 0, ctx.watts.rounded() == 0 {
+            let approx = "<1"
+            number = number.count > approx.count
+                ? String(repeating: " ", count: number.count - approx.count) + approx
+                : approx
+        }
+        let unit = "W"
+
+        // 固定数字列宽：按最宽的数字形态预留，保证左对齐后不同数值列宽一致
+        let numTemplate: String
+        if settings.powerDecimals < 0 {
+            numTemplate = "88.8"   // 自动精度恒为 3 可见字符（含小数点最宽为 "8.8"→按 "88.8" 预留更稳妥）
+        } else {
+            numTemplate = ctx.watts >= 100 ? "888" : "88"
+        }
+        let fixedNumW = ((settings.powerDecimals < 0 || pd == 0 ? numTemplate : numTemplate + "." + String(repeating: "8", count: pd)) as NSString).size(withAttributes: attrs).width
+
+        let line1 = SpeedLine(symbol: symbol, number: number, unit: unit)
+        let m = measureSpeedLine(line1, attrs: attrs, unitAttrs: unitAttrs)
+        let numColW = max(m.numW, fixedNumW)
+        let hasSymbol = m.symW > 0
+        let line1W = (hasSymbol ? m.symW + symGap : 0) + numColW + unitGap + m.unitW
+
+        // 第二行：电池图标 或 百分比数字（二选一）
+        let showBattery = settings.powerPercentStyle == .batteryIcon
+        let pctNum = formatNumber(Double(min(max(ctx.percentage, 0), 100)), decimals: settings.powerDecimals, intDigits: settings.powerIntDigits)
+        let pctUnit = "%"
+        let sNum = (pctNum as NSString).size(withAttributes: attrs)
+        let pctNumW = sNum.width
+        let pctUnitW = (pctUnit as NSString).size(withAttributes: unitAttrs).width
+        let batteryH = max(5, round(sNum.height * 0.62))
+        let batteryW = batteryGlyphWidth(height: batteryH, adapterConnected: ctx.adapterConnected)
+        let line2W = showBattery ? batteryW : (pctNumW + pctUnitW)
+
+        // 电池填充颜色：低电量红 / 低电量模式橙。着色时整张图非模板绘制。
+        let fillColor = showBattery ? batteryFillColor(ctx: ctx) : nil
+        let isTemplate = (fillColor == nil)
+
+        if settings.powerLayoutStyle == .vertical {
+            let width = max(line1W, line2W)
+            let totalTextHeight = powerLineHeight * 2
+            let topPadding = (menuBarHeight - totalTextHeight) / 2
+            let image = NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+                // 第一行左对齐绘制（数字用固定列宽，右对齐进列以保持单位 W 位置稳定）
+                drawSpeedLine(line1, at: topPadding + powerLineHeight, symColW: m.symW, numColW: numColW, unitColW: m.unitW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
+                // 第二行左对齐：电池图标或百分比
+                if showBattery {
+                    let batteryY = topPadding + (powerLineHeight - batteryH) / 2
+                    drawBatteryGlyph(at: NSPoint(x: 0, y: batteryY), height: batteryH, percentage: ctx.percentage, color: color, fillColor: fillColor, adapterConnected: ctx.adapterConnected)
+                } else {
+                    (pctNum as NSString).draw(at: NSPoint(x: 0, y: topPadding), withAttributes: attrs)
+                    (pctUnit as NSString).draw(at: NSPoint(x: pctNumW, y: topPadding + unitYAdj), withAttributes: unitAttrs)
+                }
+                return true
+            }
+            return (image, isTemplate)
+        } else {
+            let sectionGap: CGFloat = 6
+            let totalWidth = line1W + sectionGap + line2W
+            let textHeight = ("X" as NSString).size(withAttributes: attrs).height
+            let yOffset = (menuBarHeight - textHeight) / 2
+            let image = NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+                drawSpeedLine(line1, at: yOffset, symColW: m.symW, numColW: numColW, unitColW: m.unitW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
+                let x = line1W + sectionGap
+                if showBattery {
+                    let batteryY = yOffset + (textHeight - batteryH) / 2
+                    drawBatteryGlyph(at: NSPoint(x: x, y: batteryY), height: batteryH, percentage: ctx.percentage, color: color, fillColor: fillColor, adapterConnected: ctx.adapterConnected)
+                } else {
+                    (pctNum as NSString).draw(at: NSPoint(x: x, y: yOffset), withAttributes: attrs)
+                    (pctUnit as NSString).draw(at: NSPoint(x: x + pctNumW, y: yOffset + unitYAdj), withAttributes: unitAttrs)
+                }
+                return true
+            }
+            return (image, isTemplate)
+        }
+    }
+
+    // MARK: - Clock
+
+    /// text 为已完成格式化的时钟文本（可含换行符分隔的两行）
+    static func renderClock(text: String, menuBarHeight: CGFloat) -> NSImage {
+        let settings = Settings.shared
+        let font = settings.resolvedClockFont
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.controlTextColor,
+        ]
+        let lines = text.components(separatedBy: "\n")
+
+        if lines.count >= 2 {
+            let lineHeight = settings.clockFontSize + 2
+            let widths = lines.map { ($0 as NSString).size(withAttributes: attrs).width }
+            let width = widths.max() ?? 0
+            let totalTextHeight = lineHeight * 2
+            let topPadding = (menuBarHeight - totalTextHeight) / 2
+            return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+                // 居中对齐两行
+                (lines[0] as NSString).draw(at: NSPoint(x: (width - widths[0]) / 2, y: topPadding + lineHeight), withAttributes: attrs)
+                (lines[1] as NSString).draw(at: NSPoint(x: (width - widths[1]) / 2, y: topPadding), withAttributes: attrs)
+                return true
+            }
+        } else {
+            let size = (text as NSString).size(withAttributes: attrs)
+            let yOffset = (menuBarHeight - size.height) / 2
+            return NSImage(size: NSSize(width: ceil(size.width), height: menuBarHeight), flipped: false) { _ in
+                (text as NSString).draw(at: NSPoint(x: 0, y: yOffset), withAttributes: attrs)
+                return true
+            }
+        }
+    }
+
+    // MARK: - Wi-Fi
+
+    /// 绘制 Wi-Fi 扇形信号图标（0...4 格），template 风格
+    private static func drawWiFiGlyph(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, color: NSColor) {
+        switch Settings.shared.wifiIconStyle {
+        case .filledFan:
+            drawWiFiFilledFan(at: origin, size: size, bars: bars, poweredOn: poweredOn, color: color)
+            return
+        case .cornerDot:
+            drawWiFiCornerDot(at: origin, size: size, bars: bars, poweredOn: poweredOn, color: color)
+            return
+        case .arcs:
+            break
+        }
+        let arcCount = 3
+        let center = NSPoint(x: origin.x + size / 2, y: origin.y + size * 0.16)
+        let dotRadius = max(1.0, size * 0.09)
+
+        // 中心点：关机时淡显，与文字 off 一致
+        (poweredOn ? color : color.withAlphaComponent(0.28)).setFill()
+        NSBezierPath(ovalIn: NSRect(x: center.x - dotRadius, y: center.y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)).fill()
+
+        // 三段圆弧，bars>=2/3/4 对应点亮外圈
+        for i in 0..<arcCount {
+            let radius = size * (0.28 + 0.22 * CGFloat(i))
+            let path = NSBezierPath()
+            path.appendArc(withCenter: center, radius: radius, startAngle: 45, endAngle: 135)
+            path.lineWidth = max(1.0, size * 0.08)
+            // 点亮阈值：i=0→bars>=2, i=1→bars>=3, i=2→bars>=4
+            let lit = poweredOn && bars >= (i + 2)
+            (lit ? color : color.withAlphaComponent(0.28)).setStroke()
+            path.stroke()
+        }
+    }
+
+    /// 实心扇形 Wi-Fi 图标（系统/WP 风格）：整块填充的扇形，按信号强弱决定填充部分
+    private static func drawWiFiFilledFan(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, color: NSColor) {
+        // 扇形顶点在底部中心，向上张开
+        let apex = NSPoint(x: origin.x + size / 2, y: origin.y + size * 0.12)
+        let outerR = size * 0.82
+        let startAngle: CGFloat = 55
+        let endAngle: CGFloat = 125
+
+        func wedge(radius: CGFloat) -> NSBezierPath {
+            let p = NSBezierPath()
+            p.move(to: apex)
+            p.appendArc(withCenter: apex, radius: radius, startAngle: startAngle, endAngle: endAngle)
+            p.close()
+            return p
+        }
+
+        // 底色（未点亮）整块淡显
+        (poweredOn ? color.withAlphaComponent(0.28) : color.withAlphaComponent(0.18)).setFill()
+        wedge(radius: outerR).fill()
+
+        guard poweredOn && bars > 0 else { return }
+        // 点亮：按格数比例填充内部扇形（bars 0...4）
+        let ratio = CGFloat(min(max(bars, 0), 4)) / 4.0
+        color.setFill()
+        wedge(radius: outerR * ratio).fill()
+    }
+
+    /// Windows 风格 Wi-Fi 图标：圆点在左下角，扇形圆弧向右上方展开（完整 90°，含描边不超出 size 方框）
+    private static func drawWiFiCornerDot(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, color: NSColor) {
+        let lineWidth = max(1.0, size * 0.08)
+        // 顶点（圆弧圆心）锚定在真实左下角，仅留半个描边宽的余量，避免圆点被画布边界裁切
+        let inset = lineWidth / 2
+        let apex = NSPoint(x: origin.x + inset, y: origin.y + inset)
+        // 外弧半径最大化：最外圈描边外缘恰好落在方框右/上内边缘，消除右侧空白
+        let outerR = size - lineWidth
+
+        // 左下角实心 1/4 圆（与弧形同心，0°→90°）；关机时同样淡显，与文字 off 一致
+        let dotRadius = max(1.5, outerR * 0.2)
+        (poweredOn ? color : color.withAlphaComponent(0.28)).setFill()
+        let dot = NSBezierPath()
+        dot.move(to: apex)
+        dot.appendArc(withCenter: apex, radius: dotRadius, startAngle: 0, endAngle: 90)
+        dot.close()
+        dot.fill()
+
+        // 三段 0°→90° 完整圆弧（水平到垂直）
+        let arcCount = 3
+        for i in 0..<arcCount {
+            let radius = outerR * (0.45 + 0.275 * CGFloat(i))   // 0.45 / 0.725 / 1.0
+            let path = NSBezierPath()
+            path.appendArc(withCenter: apex, radius: radius, startAngle: 0, endAngle: 90)
+            path.lineWidth = lineWidth
+            let lit = poweredOn && bars >= (i + 2)
+            (lit ? color : color.withAlphaComponent(0.28)).setStroke()
+            path.stroke()
+        }
+    }
+
+    static func renderWiFi(ctx: WiFiContext, menuBarHeight: CGFloat) -> NSImage {
+        let settings = Settings.shared
+        let font = settings.resolvedWiFiFont
+        let color = NSColor.controlTextColor
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+        ]
+        var unitAttrs = attrs
+        unitAttrs[.font] = settings.resolvedWiFiUnitFont
+        let unitYAdj = unitBaselineOffset(attrs: attrs, unitAttrs: unitAttrs)
+        let sample = ctx.sample
+        let poweredOn = sample?.isPoweredOn ?? false
+        let connected = sample?.isConnected ?? false
+        let bars = sample?.signalBars ?? 0
+
+        // 文本值：分成数字与单位两部分（单位可用独立字体/字号）
+        var numText: String
+        var unitText: String = ""
+        if settings.wifiSignalStyle == .hidden {
+            numText = ""
+        } else if !poweredOn {
+            numText = "off"
+        } else if !connected {
+            numText = "--"
+        } else {
+            switch settings.wifiSignalStyle {
+            case .bars: numText = "\(bars)/4"
+            case .percent: numText = formatNumber(Double(sample?.signalPercent ?? 0), decimals: settings.wifiDecimals, intDigits: settings.wifiIntDigits); unitText = "%"
+            case .dBm: numText = formatNumber(Double(sample?.rssi ?? 0), decimals: settings.wifiDecimals, intDigits: settings.wifiIntDigits); unitText = "dBm"
+            case .hidden: numText = ""
+            }
+        }
+
+        // 信号值隐藏时强制显示图标（否则组件将没有任何可见内容）
+        let iconOnly = settings.wifiSignalStyle == .hidden
+        let showIcon = settings.wifiShowIcon || iconOnly
+        // 图标大小 = 基准 * 用户缩放（不再因单行/多行自动放大）
+        let baseIconSize = max(9, round(menuBarHeight * 0.62))
+        let iconSize = max(6, round(baseIconSize * settings.wifiIconScale))
+        let numW = (numText as NSString).size(withAttributes: attrs).width
+        let unitW = unitText.isEmpty ? 0 : (unitText as NSString).size(withAttributes: unitAttrs).width
+        let valWidth = numW + unitW
+        let valHeight = (numText as NSString).size(withAttributes: attrs).height
+
+        func drawValue(atX x: CGFloat, y: CGFloat) {
+            (numText as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attrs)
+            if !unitText.isEmpty {
+                (unitText as NSString).draw(at: NSPoint(x: x + numW, y: y + unitYAdj), withAttributes: unitAttrs)
+            }
+        }
+
+        if settings.wifiLayoutStyle == .vertical && showIcon {
+            // 上图标下数值
+            let width = max(iconSize, valWidth)
+            let contentH = iconSize + valHeight
+            let topPadding = (menuBarHeight - contentH) / 2
+            return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+                drawWiFiGlyph(at: NSPoint(x: (width - iconSize) / 2, y: topPadding + valHeight), size: iconSize, bars: bars, poweredOn: poweredOn, color: color)
+                drawValue(atX: (width - valWidth) / 2, y: topPadding)
+                return true
+            }
+        } else {
+            // 横向：图标 + 数值
+            let gap: CGFloat = showIcon ? 3 : 0
+            let iconW = showIcon ? iconSize : 0
+            let totalWidth = iconW + gap + valWidth
+            let yOffset = (menuBarHeight - valHeight) / 2
+            // 图标垂直对齐：居中，或向下对齐（图标底边与其他两行组件第二行文字的可见底部/基线对齐）
+            let refLineHeight = settings.fontSize + 2
+            let refTopPadding = (menuBarHeight - refLineHeight * 2) / 2
+            // 第二行文字基线 = 该行绘制原点 + |descender|，数字的可见底部即落在基线上
+            let baseline = refTopPadding + abs(settings.resolvedFont.descender)
+            let iconY: CGFloat = settings.wifiIconAlign == .bottom
+                ? baseline
+                : (menuBarHeight - iconSize) / 2
+            return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+                if showIcon {
+                    drawWiFiGlyph(at: NSPoint(x: 0, y: iconY), size: iconSize, bars: bars, poweredOn: poweredOn, color: color)
+                }
+                drawValue(atX: iconW + gap, y: yOffset)
+                return true
+            }
+        }
+    }
+
+    // MARK: - Volume
+
+    private static func drawVolumeGlyph(at origin: CGPoint, size: CGFloat, level: Double, muted: Bool, color: NSColor) {
+        // 喇叭主体
+        let spkW = size * 0.4
+        let spkH = size * 0.5
+        let bodyX = origin.x
+        let bodyY = origin.y + (size - spkH) / 2
+        let path = NSBezierPath()
+        // 方块 + 三角组成喇叭
+        let boxW = spkW * 0.45
+        path.appendRect(NSRect(x: bodyX, y: bodyY + spkH * 0.28, width: boxW, height: spkH * 0.44))
+        path.move(to: NSPoint(x: bodyX + boxW, y: bodyY + spkH * 0.28))
+        path.line(to: NSPoint(x: bodyX + spkW, y: bodyY))
+        path.line(to: NSPoint(x: bodyX + spkW, y: bodyY + spkH))
+        path.line(to: NSPoint(x: bodyX + boxW, y: bodyY + spkH * 0.72))
+        path.close()
+        color.setFill()
+        path.fill()
+
+        let waveX = bodyX + spkW + size * 0.06
+        let waveCenterY = origin.y + size / 2
+        if muted {
+            // 画叉
+            let x1 = waveX + size * 0.02
+            let s = size * 0.22
+            let cross = NSBezierPath()
+            cross.lineWidth = max(1.0, size * 0.08)
+            cross.move(to: NSPoint(x: x1, y: waveCenterY - s))
+            cross.line(to: NSPoint(x: x1 + s * 2, y: waveCenterY + s))
+            cross.move(to: NSPoint(x: x1, y: waveCenterY + s))
+            cross.line(to: NSPoint(x: x1 + s * 2, y: waveCenterY - s))
+            color.setStroke()
+            cross.stroke()
+        } else {
+            // 根据音量画 1~2 条弧
+            let waveCount = level > 0.66 ? 2 : (level > 0.05 ? 1 : 0)
+            for i in 0..<waveCount {
+                let r = size * (0.16 + 0.16 * CGFloat(i))
+                let arc = NSBezierPath()
+                arc.appendArc(withCenter: NSPoint(x: waveX, y: waveCenterY), radius: r, startAngle: -55, endAngle: 55)
+                arc.lineWidth = max(1.0, size * 0.07)
+                color.setStroke()
+                arc.stroke()
+            }
+        }
+    }
+
+    static func renderVolume(ctx: VolumeContext, menuBarHeight: CGFloat) -> NSImage {
+        let settings = Settings.shared
+        let font = settings.resolvedVolumeFont
+        let color = NSColor.controlTextColor
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+        ]
+        var unitAttrs = attrs
+        unitAttrs[.font] = settings.resolvedVolumeUnitFont
+        let unitYAdj = unitBaselineOffset(attrs: attrs, unitAttrs: unitAttrs)
+        let sample = ctx.sample
+        let level = sample?.volume ?? 0
+        let muted = sample?.effectivelyMuted ?? false
+
+        var numText = ""
+        var unitText = ""
+        switch settings.volumeValueStyle {
+        case .percent:
+            numText = formatNumber(muted ? 0 : Double(sample?.volumePercent ?? 0), decimals: settings.volumeDecimals, intDigits: settings.volumeIntDigits)
+            unitText = "%"
+        case .bar, .hidden: break
+        }
+
+        let showIcon = settings.volumeShowIcon
+        let hasText = !numText.isEmpty
+        // 图标大小 = 基准 * 用户缩放（不再因 Icon Only 自动放大）
+        let baseIconSize = max(9, round(menuBarHeight * 0.62))
+        let iconSize = max(6, round(baseIconSize * settings.volumeIconScale))
+        let numW = hasText ? (numText as NSString).size(withAttributes: attrs).width : 0
+        let unitW = (hasText && !unitText.isEmpty) ? (unitText as NSString).size(withAttributes: unitAttrs).width : 0
+        let valWidth = numW + unitW
+        let valHeight = hasText ? (numText as NSString).size(withAttributes: attrs).height : 0
+
+        func drawValue(atX x: CGFloat, y: CGFloat) {
+            (numText as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attrs)
+            if !unitText.isEmpty {
+                (unitText as NSString).draw(at: NSPoint(x: x + numW, y: y + unitYAdj), withAttributes: unitAttrs)
+            }
+        }
+
+        // 音量条样式
+        if settings.volumeValueStyle == .bar {
+            let barW = round(menuBarHeight * 1.6)
+            let barH = max(3, round(menuBarHeight * 0.16))
+            let gap: CGFloat = showIcon ? 3 : 0
+            let iconW = showIcon ? iconSize : 0
+            let totalWidth = iconW + gap + barW
+            return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+                if showIcon {
+                    drawVolumeGlyph(at: NSPoint(x: 0, y: (menuBarHeight - iconSize) / 2), size: iconSize, level: level, muted: muted, color: color)
+                }
+                let barY = (menuBarHeight - barH) / 2
+                let track = NSBezierPath(roundedRect: NSRect(x: iconW + gap, y: barY, width: barW, height: barH), xRadius: barH / 2, yRadius: barH / 2)
+                color.withAlphaComponent(0.28).setFill(); track.fill()
+                let fillW = barW * CGFloat(muted ? 0 : level)
+                if fillW > 0.5 {
+                    let fill = NSBezierPath(roundedRect: NSRect(x: iconW + gap, y: barY, width: fillW, height: barH), xRadius: barH / 2, yRadius: barH / 2)
+                    color.setFill(); fill.fill()
+                }
+                return true
+            }
+        }
+
+        if settings.volumeLayoutStyle == .vertical && showIcon && hasText {
+            let width = max(iconSize, valWidth)
+            let contentH = iconSize + valHeight
+            let topPadding = (menuBarHeight - contentH) / 2
+            return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+                drawVolumeGlyph(at: NSPoint(x: (width - iconSize) / 2, y: topPadding + valHeight), size: iconSize, level: level, muted: muted, color: color)
+                drawValue(atX: (width - valWidth) / 2, y: topPadding)
+                return true
+            }
+        } else {
+            let gap: CGFloat = (showIcon && hasText) ? 3 : 0
+            let iconW = showIcon ? iconSize : 0
+            let totalWidth = iconW + gap + valWidth
+            return NSImage(size: NSSize(width: ceil(max(totalWidth, iconW)), height: menuBarHeight), flipped: false) { _ in
+                if showIcon {
+                    drawVolumeGlyph(at: NSPoint(x: 0, y: (menuBarHeight - iconSize) / 2), size: iconSize, level: level, muted: muted, color: color)
+                }
+                if hasText {
+                    drawValue(atX: iconW + gap, y: (menuBarHeight - valHeight) / 2)
+                }
+                return true
+            }
+        }
+    }
+
+    // MARK: - Proxy
+
+    /// 绘制代理模式图标（常规=菱形规则、全局=地球、TUN=隧道）
+    private static func drawProxyModeGlyph(at origin: CGPoint, size: CGFloat, mode: String, color: NSColor) {
+        color.setStroke()
+        color.setFill()
+        let lw = max(1.0, size * 0.09)
+        let cx = origin.x + size / 2
+        let cy = origin.y + size / 2
+        switch mode {
+        case "global":
+            // 地球：圆 + 一条经线 + 一条纬线
+            let r = size * 0.42
+            let circle = NSBezierPath(ovalIn: NSRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+            circle.lineWidth = lw; circle.stroke()
+            let vert = NSBezierPath(ovalIn: NSRect(x: cx - r * 0.5, y: cy - r, width: r, height: r * 2))
+            vert.lineWidth = lw; vert.stroke()
+            let h = NSBezierPath()
+            h.move(to: NSPoint(x: cx - r, y: cy)); h.line(to: NSPoint(x: cx + r, y: cy))
+            h.lineWidth = lw; h.stroke()
+        case "tun":
+            // 隧道：拱形门 + 底线
+            let r = size * 0.4
+            let arch = NSBezierPath()
+            arch.appendArc(withCenter: NSPoint(x: cx, y: cy - r * 0.2), radius: r, startAngle: 0, endAngle: 180)
+            arch.line(to: NSPoint(x: cx - r, y: cy - r * 0.9))
+            arch.line(to: NSPoint(x: cx + r, y: cy - r * 0.9))
+            arch.close()
+            arch.lineWidth = lw; arch.stroke()
+            let inner = NSBezierPath()
+            inner.appendArc(withCenter: NSPoint(x: cx, y: cy - r * 0.2), radius: r * 0.45, startAngle: 0, endAngle: 180)
+            inner.line(to: NSPoint(x: cx - r * 0.45, y: cy - r * 0.9))
+            inner.line(to: NSPoint(x: cx + r * 0.45, y: cy - r * 0.9))
+            inner.close()
+            inner.fill()
+        default:
+            // rule/常规：菱形（规则分流）
+            let r = size * 0.42
+            let diamond = NSBezierPath()
+            diamond.move(to: NSPoint(x: cx, y: cy + r))
+            diamond.line(to: NSPoint(x: cx + r, y: cy))
+            diamond.line(to: NSPoint(x: cx, y: cy - r))
+            diamond.line(to: NSPoint(x: cx - r, y: cy))
+            diamond.close()
+            diamond.lineWidth = lw; diamond.stroke()
+        }
+    }
+
+    static func renderProxy(ctx: ProxyContext, menuBarHeight: CGFloat) -> NSImage {
+        let settings = Settings.shared
+        let speedImage = renderProxySpeed(ctx: ctx, menuBarHeight: menuBarHeight)
+
+        // 无需前缀（标识/图标）时直接返回速度图
+        guard settings.proxyShowLabel || settings.proxyShowModeIcon else { return speedImage }
+
+        let font = settings.resolvedProxyFont
+        let color = NSColor.controlTextColor
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+
+        let showIcon = settings.proxyShowModeIcon
+        let iconSize = showIcon ? max(9, round(menuBarHeight * 0.5)) : 0
+        let labelText = settings.proxyShowLabel ? "proxy" : ""
+        let labelSize = labelText.isEmpty ? .zero : (labelText as NSString).size(withAttributes: attrs)
+        let iconGap: CGFloat = (showIcon && !labelText.isEmpty) ? 2 : 0
+        let prefixGap: CGFloat = 3
+        let prefixW = iconSize + iconGap + labelSize.width
+        let totalW = prefixW + prefixGap + speedImage.size.width
+        let mode = ctx.status.connected ? ctx.status.mode : ""
+
+        return NSImage(size: NSSize(width: ceil(totalW), height: menuBarHeight), flipped: false) { _ in
+            var x: CGFloat = 0
+            if showIcon {
+                drawProxyModeGlyph(at: NSPoint(x: x, y: (menuBarHeight - iconSize) / 2), size: iconSize, mode: mode, color: color)
+                x += iconSize + iconGap
+            }
+            if !labelText.isEmpty {
+                (labelText as NSString).draw(at: NSPoint(x: x, y: (menuBarHeight - labelSize.height) / 2), withAttributes: attrs)
+                x += labelSize.width
+            }
+            x += prefixGap
+            speedImage.draw(at: NSPoint(x: x, y: 0), from: .zero, operation: .sourceOver, fraction: 1.0)
+            return true
+        }
+    }
+
+    private static func renderProxySpeed(ctx: ProxyContext, menuBarHeight: CGFloat) -> NSImage {
+        let settings = Settings.shared
+        let font = settings.resolvedProxyFont
+        let color = NSColor.controlTextColor
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+        ]
+        var unitAttrs = attrs
+        unitAttrs[.font] = settings.resolvedProxyUnitFont
+        let pd = settings.proxyDecimals
+        // 自动精度（pd<0）时 ProxyFormatter.value 已定宽，无需再补整数位
+        func proxyNum(_ v: Double) -> String {
+            let s = ProxyFormatter.value(v, decimals: pd)
+            return pd < 0 ? s : padIntegerDigits(s, minIntDigits: settings.proxyIntDigits)
+        }
+        let connected = ctx.status.connected
+        let up = ctx.status.traffic.up
+        let down = ctx.status.traffic.down
+
+        // 合并总速度模式：单一 ↕ 总吞吐（上+下），忽略上下分列
+        if settings.proxyDisplayMode == .combined {
+            let total = up + down
+            let totalNum = connected ? proxyNum(total) : "--"
+            let totalUnit = connected ? ProxyFormatter.unit(total * 8) : ""
+            let totalLine = SpeedLine(symbol: "↕", number: totalNum, unit: totalUnit)
+            let m = measureSpeedLine(totalLine, attrs: attrs, unitAttrs: unitAttrs)
+            let symGap = settings.componentGap
+            let unitGap = settings.unitGap
+
+            if settings.proxyLayoutStyle == .horizontal {
+                let text = connected ? "↕\(totalNum)\(totalUnit)" : "proxy --"
+                let size = (text as NSString).size(withAttributes: attrs)
+                let yOffset = (menuBarHeight - size.height) / 2
+                return NSImage(size: NSSize(width: ceil(size.width), height: menuBarHeight), flipped: false) { _ in
+                    (text as NSString).draw(at: NSPoint(x: 0, y: yOffset), withAttributes: attrs)
+                    return true
+                }
+            }
+
+            // 垂直模式下也是单行（总速度只有一行），垂直居中
+            let width = (m.symW + symGap) + m.numW + unitGap + m.unitW
+            let lh = settings.proxyFontSize + 2
+            let yOffset = (menuBarHeight - lh) / 2
+            return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+                drawSpeedLine(totalLine, at: yOffset, symColW: m.symW, numColW: m.numW, unitColW: m.unitW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
+                return true
+            }
+        }
+
+        // 两行：↑ 速率 / ↓ 速率（沿用网速的分列对齐）
+        let symGap = settings.componentGap
+        let unitGap = settings.unitGap
+
+        let upNum = connected ? proxyNum(up) : "--"
+        let upUnit = connected ? ProxyFormatter.unit(up * 8) : ""
+        let downNum = connected ? proxyNum(down) : "--"
+        let downUnit = connected ? ProxyFormatter.unit(down * 8) : ""
+
+        let upLine = SpeedLine(symbol: "↑", number: upNum, unit: upUnit)
+        let downLine = SpeedLine(symbol: "↓", number: downNum, unit: downUnit)
+        let upM = measureSpeedLine(upLine, attrs: attrs, unitAttrs: unitAttrs)
+        let downM = measureSpeedLine(downLine, attrs: attrs, unitAttrs: unitAttrs)
+        let symColW = max(upM.symW, downM.symW)
+        let numColW = max(upM.numW, downM.numW)
+        let unitColW = max(upM.unitW, downM.unitW)
+
+        let lineHeight = settings.proxyFontSize + 2
+
+        if settings.proxyLayoutStyle == .horizontal {
+            // 单行：↑n ↓n
+            let text = connected ? "↑\(upNum)\(upUnit) ↓\(downNum)\(downUnit)" : "proxy --"
+            let size = (text as NSString).size(withAttributes: attrs)
+            let yOffset = (menuBarHeight - size.height) / 2
+            return NSImage(size: NSSize(width: ceil(size.width), height: menuBarHeight), flipped: false) { _ in
+                (text as NSString).draw(at: NSPoint(x: 0, y: yOffset), withAttributes: attrs)
+                return true
+            }
+        }
+
+        let width = (symColW + symGap) + numColW + unitGap + unitColW
+        let totalTextHeight = lineHeight * 2
+        let topPadding = (menuBarHeight - totalTextHeight) / 2
+        return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+            drawSpeedLine(upLine, at: topPadding + lineHeight, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
+            drawSpeedLine(downLine, at: topPadding, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
+            return true
+        }
+    }
+
+    // MARK: - IME
+
+    static func renderIME(ctx: IMEContext, menuBarHeight: CGFloat) -> NSImage {
+        let settings = Settings.shared
+        let sample = ctx.sample
+        let font = settings.resolvedIMEFont
+        let color = NSColor.controlTextColor
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+
+        // 系统图标样式：直接使用系统提供的输入源图标（与系统菜单栏一致）
+        if settings.imeIconStyle == .system, let icon = ctx.systemIcon {
+            let iconH = max(10, round(menuBarHeight * (0.62 + 0.02 * (settings.imeFontSize - 9))))
+            let aspect = icon.size.width > 0 ? icon.size.width / max(1, icon.size.height) : 1
+            let iconW = max(8, round(iconH * aspect))
+            let imgW = max(iconW, round(iconH))
+            let img = NSImage(size: NSSize(width: imgW, height: menuBarHeight), flipped: false) { _ in
+                let rect = NSRect(x: (imgW - iconW) / 2, y: (menuBarHeight - iconH) / 2, width: iconW, height: iconH)
+                icon.draw(in: rect)
+                return true
+            }
+            img.isTemplate = icon.isTemplate
+            return img
+        }
+
+        // 显示名称则用本地化全名，否则用简短标识
+        let text: String
+        if settings.imeShowLabel {
+            text = sample?.localizedName ?? sample?.shortName ?? "?"
+        } else {
+            text = sample?.shortName ?? "?"
+        }
+        let size = (text as NSString).size(withAttributes: attrs)
+        let imgWidth = ceil(max(size.width, 8))
+        let yOffset = (menuBarHeight - size.height) / 2
+        let xOffset = (imgWidth - size.width) / 2
+        return NSImage(size: NSSize(width: imgWidth, height: menuBarHeight), flipped: false) { _ in
+            (text as NSString).draw(at: NSPoint(x: xOffset, y: yOffset), withAttributes: attrs)
+            return true
+        }
+    }
+}

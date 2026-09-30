@@ -1,6 +1,6 @@
 import AppKit
 
-final class ProxySettingsView: NSView {
+final class ProxySettingsView: SettingsFormView {
 
     private var showCheckbox: NSButton!
     private var modeSegment: NSSegmentedControl!
@@ -20,186 +20,137 @@ final class ProxySettingsView: NSView {
     private var unitSizePopup: NSPopUpButton!
     private var socketRow: NSStackView!
     private var urlRow: NSStackView!
-    private var statusLabel: NSTextField!
+    private var availableFonts: [String] = []
 
-    private static let intervalOptions: [(label: String, value: Double)] = [
+    /// 代理通过长连接订阅 + 定时拉取，刷新间隔选项更粗
+    private static let proxyIntervalOptions: [(label: String, value: Double)] = [
         ("1s", 1.0), ("2s", 2.0), ("3s", 3.0), ("5s", 5.0), ("10s", 10.0),
     ]
-
-    private var availableFonts: [String] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setup()
-        loadSettings()
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshFromSettings), name: .settingsDidChange, object: nil)
+        reloadFromSettings()
     }
 
-    required init?(coder: NSCoder) { fatalError() }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
-    deinit { NotificationCenter.default.removeObserver(self) }
+    // MARK: - Setup
 
     private func setup() {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+        // 显示开关 + 说明
+        showCheckbox = makeCheckbox(L("Show Proxy Speed in Menu Bar"), target: self, action: #selector(showChanged))
+        let note = makeNote(L("Reads live traffic from a mihomo (Clash) core via its RESTful API (e.g. Clash Verge Rev, Mihomo Party)."))
+        addSection(title: L("General"), rows: [showCheckbox, note])
 
-        showCheckbox = NSButton(checkboxWithTitle: "Show Proxy Speed in Menu Bar", target: self, action: #selector(showChanged))
-        stack.addArrangedSubview(showCheckbox)
-
-        let desc = NSTextField(wrappingLabelWithString: "Reads live traffic from a mihomo (Clash) core via its RESTful API (e.g. Clash Verge Rev, Mihomo Party).")
-        desc.isEditable = false
-        desc.textColor = .secondaryLabelColor
-        desc.preferredMaxLayoutWidth = 400
-        stack.addArrangedSubview(desc)
-
-        let modeRow = makeRow("Connection:")
-        modeSegment = NSSegmentedControl(labels: ["Unix Socket", "HTTP (TCP)"], trackingMode: .selectOne, target: self, action: #selector(modeChanged))
-        modeRow.addArrangedSubview(modeSegment)
-        stack.addArrangedSubview(modeRow)
-
-        socketRow = makeRow("Socket Path:")
-        socketPathField = NSTextField(string: "")
+        // 控制器连接（内容）
+        modeSegment = makeSegmented(
+            [L("Unix Socket"), L("HTTP (TCP)")],
+            target: self,
+            action: #selector(modeChanged)
+        )
+        socketPathField = makeTextField(width: 260, target: self, action: #selector(socketChanged))
         socketPathField.placeholderString = "/tmp/verge/verge-mihomo.sock"
-        socketPathField.target = self
-        socketPathField.action = #selector(socketChanged)
-        socketPathField.translatesAutoresizingMaskIntoConstraints = false
-        socketPathField.widthAnchor.constraint(equalToConstant: 260).isActive = true
-        socketRow.addArrangedSubview(socketPathField)
-        stack.addArrangedSubview(socketRow)
+        socketRow = makeRow(L("Socket Path:"), control: socketPathField)
 
-        urlRow = makeRow("Controller URL:")
-        urlField = NSTextField(string: "")
+        urlField = makeTextField(width: 260, target: self, action: #selector(urlChanged))
         urlField.placeholderString = "http://127.0.0.1:9090"
-        urlField.target = self
-        urlField.action = #selector(urlChanged)
-        urlField.translatesAutoresizingMaskIntoConstraints = false
-        urlField.widthAnchor.constraint(equalToConstant: 260).isActive = true
-        urlRow.addArrangedSubview(urlField)
-        stack.addArrangedSubview(urlRow)
+        urlRow = makeRow(L("Controller URL:"), control: urlField)
 
-        let secretRow = makeRow("Secret:")
         secretField = NSSecureTextField(string: "")
-        secretField.placeholderString = "optional API secret"
+        secretField.placeholderString = L("optional API secret")
         secretField.target = self
         secretField.action = #selector(secretChanged)
-        secretField.translatesAutoresizingMaskIntoConstraints = false
-        secretField.widthAnchor.constraint(equalToConstant: 260).isActive = true
-        secretRow.addArrangedSubview(secretField)
-        stack.addArrangedSubview(secretRow)
+        NSLayoutConstraint.activate([
+            secretField.widthAnchor.constraint(equalToConstant: 260),
+        ])
 
-        let intervalRow = makeRow("Poll Interval:")
-        intervalPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for i in Self.intervalOptions { intervalPopup.addItem(withTitle: i.label) }
-        intervalPopup.target = self
-        intervalPopup.action = #selector(intervalChanged)
-        intervalRow.addArrangedSubview(intervalPopup)
-        stack.addArrangedSubview(intervalRow)
+        hideOfflineCheckbox = makeCheckbox(
+            L("Hide component when disconnected"),
+            target: self,
+            action: #selector(hideOfflineChanged)
+        )
+        showModeIconCheckbox = makeCheckbox(L("Show mode icon"), target: self, action: #selector(showModeIconChanged))
 
-        hideOfflineCheckbox = NSButton(checkboxWithTitle: "Hide component when disconnected", target: self, action: #selector(hideOfflineChanged))
-        stack.addArrangedSubview(hideOfflineCheckbox)
+        addSection(title: L("Controller:"), rows: [
+            makeRow(L("Connection:"), control: modeSegment),
+            socketRow,
+            urlRow,
+            makeRow(L("Secret:"), control: secretField),
+            hideOfflineCheckbox,
+            showModeIconCheckbox,
+        ])
 
-        let displayRow = makeRow("Speed Display:")
-        displaySegment = NSSegmentedControl(labels: ["Up / Down", "Combined Total"], trackingMode: .selectOne, target: self, action: #selector(displayChanged))
-        displayRow.addArrangedSubview(displaySegment)
-        stack.addArrangedSubview(displayRow)
+        // 内容样式：速度显示方式
+        displaySegment = makeSegmented(
+            [L("Up / Down"), L("Combined")],
+            target: self,
+            action: #selector(displayChanged)
+        )
+        showLabelCheckbox = makeCheckbox(L("Show \"proxy\" label"), target: self, action: #selector(showLabelChanged))
+        addSection(title: L("Content"), rows: [
+            makeRow(L("Speed Display:"), control: displaySegment),
+            showLabelCheckbox,
+        ])
 
-        let layoutRow = makeRow("Layout:")
-        layoutSegment = NSSegmentedControl(labels: ["Vertical", "Horizontal"], trackingMode: .selectOne, target: self, action: #selector(layoutChanged))
-        layoutRow.addArrangedSubview(layoutSegment)
-        stack.addArrangedSubview(layoutRow)
+        // 布局
+        layoutSegment = makeSegmented(
+            [L("Vertical"), L("Horizontal")],
+            target: self,
+            action: #selector(layoutChanged)
+        )
+        addSection(title: L("Layout"), rows: [
+            makeRow(L("Layout:"), control: layoutSegment),
+        ])
 
-        showLabelCheckbox = NSButton(checkboxWithTitle: L("Show \"proxy\" label"), target: self, action: #selector(showLabelChanged))
-        stack.addArrangedSubview(showLabelCheckbox)
+        // 字体与精度
+        let font = makeFontRow(
+            target: self,
+            fontAction: #selector(fontChanged),
+            sizeAction: #selector(sizeChanged)
+        )
+        fontPopup = font.fontPopup
+        sizePopup = font.sizePopup
+        availableFonts = font.availableFonts
 
-        showModeIconCheckbox = NSButton(checkboxWithTitle: L("Show mode icon"), target: self, action: #selector(showModeIconChanged))
-        stack.addArrangedSubview(showModeIconCheckbox)
+        let precision = makePrecisionRow(
+            target: self,
+            decimalsAction: #selector(decimalsChanged),
+            intDigitsAction: #selector(intDigitsChanged),
+            unitSizeAction: #selector(unitSizeChanged)
+        )
+        decimalsPopup = precision.decimalsPopup
+        intDigitsPopup = precision.intDigitsPopup
+        unitSizePopup = precision.unitSizePopup
 
-        let fontRow = makeRow("Font:")
-        fontPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        availableFonts = []
-        fontPopup.addItem(withTitle: "System Monospace")
-        let monoFonts = (NSFontManager.shared.availableFontNames(with: .fixedPitchFontMask) ?? []).sorted()
-        var uniqueFamilies: [String] = []
-        for fontName in monoFonts {
-            if let font = NSFont(name: fontName, size: 12) {
-                let family = font.familyName ?? fontName
-                if !uniqueFamilies.contains(family) { uniqueFamilies.append(family) }
-            }
-        }
-        for family in uniqueFamilies { fontPopup.addItem(withTitle: family); availableFonts.append(family) }
-        fontPopup.target = self
-        fontPopup.action = #selector(fontChanged)
-        fontRow.addArrangedSubview(fontPopup)
-        fontRow.addArrangedSubview(makeLabel("Size:"))
-        sizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for size in Settings.fontSizeOptions { sizePopup.addItem(withTitle: "\(size)") }
-        sizePopup.target = self
-        sizePopup.action = #selector(sizeChanged)
-        fontRow.addArrangedSubview(sizePopup)
-        stack.addArrangedSubview(fontRow)
+        addSection(title: L("Appearance"), rows: [font.row, precision.row])
 
-        let precisionRow = makeRow(L("Decimals:"))
-        decimalsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for d in Settings.decimalsOptions { decimalsPopup.addItem(withTitle: decimalsOptionLabel(d)) }
-        decimalsPopup.target = self
-        decimalsPopup.action = #selector(decimalsChanged)
-        precisionRow.addArrangedSubview(decimalsPopup)
-        precisionRow.addArrangedSubview(makeLabel(L("Int Digits:")))
-        intDigitsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for n in Settings.intDigitsOptions { intDigitsPopup.addItem(withTitle: "\(n)") }
-        intDigitsPopup.target = self
-        intDigitsPopup.action = #selector(intDigitsChanged)
-        precisionRow.addArrangedSubview(intDigitsPopup)
-        precisionRow.addArrangedSubview(makeLabel(L("Unit Size:")))
-        unitSizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        unitSizePopup.addItem(withTitle: L("Same"))
-        for size in Settings.fontSizeOptions { unitSizePopup.addItem(withTitle: "\(size)") }
-        unitSizePopup.target = self
-        unitSizePopup.action = #selector(unitSizeChanged)
-        precisionRow.addArrangedSubview(unitSizePopup)
-        stack.addArrangedSubview(precisionRow)
+        // 刷新间隔
+        let interval = makeOptionRow(
+            L("Poll Interval:"),
+            items: Self.proxyIntervalOptions.map { $0.label },
+            target: self,
+            action: #selector(intervalChanged)
+        )
+        intervalPopup = interval.popup
+        addSection(title: L("Update Interval:"), rows: [interval.row])
 
-        let restoreButton = NSButton(title: "Restore Defaults", target: self, action: #selector(restoreDefaults))
-        restoreButton.bezelStyle = .rounded
-        stack.addArrangedSubview(restoreButton)
+        addRestoreButton(action: #selector(restoreDefaults))
     }
 
-    private func makeRow(_ labelText: String) -> NSStackView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.spacing = 8
-        row.alignment = .centerY
-        row.addArrangedSubview(makeLabel(labelText))
-        return row
-    }
+    // MARK: - Settings
 
-    private func makeLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.isEditable = false
-        label.isBordered = false
-        label.backgroundColor = .clear
-        return label
-    }
-
-    private func loadSettings() {
+    override func loadSettings() {
         let s = Settings.shared
+
         showCheckbox.state = s.showProxy ? .on : .off
         modeSegment.selectedSegment = s.proxyControllerMode.rawValue
         socketPathField.stringValue = s.proxySocketPath
         urlField.stringValue = s.proxyControllerURL
         secretField.stringValue = s.proxySecret
-        let idx = Self.intervalOptions.firstIndex(where: { $0.value == s.proxyConnectionsInterval }) ?? 1
+        let idx = Self.proxyIntervalOptions.firstIndex(where: { $0.value == s.proxyConnectionsInterval }) ?? 1
         intervalPopup.selectItem(at: idx)
         hideOfflineCheckbox.state = s.proxyHideWhenOffline ? .on : .off
         displaySegment.selectedSegment = s.proxyDisplayMode.rawValue
@@ -207,39 +158,46 @@ final class ProxySettingsView: NSView {
         showLabelCheckbox.state = s.proxyShowLabel ? .on : .off
         showModeIconCheckbox.state = s.proxyShowModeIcon ? .on : .off
 
-        if let name = s.proxyFontName, let i = availableFonts.firstIndex(of: name) {
-            fontPopup.selectItem(at: i + 1)
-        } else {
-            fontPopup.selectItem(at: 0)
-        }
-        let sizeIdx = Settings.fontSizeOptions.firstIndex(of: Int(s.proxyFontSize)) ?? 2
-        sizePopup.selectItem(at: sizeIdx)
-        decimalsPopup.selectItem(at: Settings.decimalsOptions.firstIndex(of: s.proxyDecimals) ?? 1)
-        intDigitsPopup.selectItem(at: Settings.intDigitsOptions.firstIndex(of: s.proxyIntDigits) ?? 0)
-        if s.proxyUnitFontSize > 0, let ui = Settings.fontSizeOptions.firstIndex(of: Int(s.proxyUnitFontSize)) {
-            unitSizePopup.selectItem(at: ui + 1)
-        } else {
-            unitSizePopup.selectItem(at: 0)
-        }
+        selectFont(fontPopup, name: s.proxyFontName, availableFonts: availableFonts)
+        selectFontSize(sizePopup, size: s.proxyFontSize)
+        selectPrecision(
+            decimals: decimalsPopup, decimalsValue: s.proxyDecimals,
+            intDigits: intDigitsPopup, intDigitsValue: s.proxyIntDigits,
+            unitSize: unitSizePopup, unitSizeValue: s.proxyUnitFontSize
+        )
 
         updateEnabled()
     }
 
+    override func updatePreview() {
+        let s = Settings.shared
+        guard s.showProxy else {
+            setPreviewMessage(L("Not available"))
+            return
+        }
+        let ctx = ComponentRenderer.ProxyContext(status: PreviewSamples.proxy)
+        setPreviewImage(ComponentRenderer.renderProxy(ctx: ctx, menuBarHeight: PreviewLayout.menuBarHeight))
+    }
+
+    // MARK: - Dependent state
+
     private func updateEnabled() {
         let on = showCheckbox.state == .on
-        modeSegment.isEnabled = on
         let isSocket = Settings.shared.proxyControllerMode == .unixSocket
+
         socketRow.isHidden = !isSocket
         urlRow.isHidden = isSocket
+
+        modeSegment.isEnabled = on
         socketPathField.isEnabled = on
         urlField.isEnabled = on
         secretField.isEnabled = on
         intervalPopup.isEnabled = on
         hideOfflineCheckbox.isEnabled = on
+        showModeIconCheckbox.isEnabled = on
         displaySegment.isEnabled = on
         layoutSegment.isEnabled = on
         showLabelCheckbox.isEnabled = on
-        showModeIconCheckbox.isEnabled = on
         fontPopup.isEnabled = on
         sizePopup.isEnabled = on
         decimalsPopup.isEnabled = on
@@ -247,34 +205,89 @@ final class ProxySettingsView: NSView {
         unitSizePopup.isEnabled = on
     }
 
-    @objc private func showChanged() { Settings.shared.showProxy = showCheckbox.state == .on; updateEnabled() }
-    @objc private func modeChanged() { Settings.shared.proxyControllerMode = ProxyControllerMode(rawValue: modeSegment.selectedSegment) ?? .unixSocket; updateEnabled() }
-    @objc private func socketChanged() { Settings.shared.proxySocketPath = socketPathField.stringValue }
-    @objc private func urlChanged() { Settings.shared.proxyControllerURL = urlField.stringValue }
-    @objc private func secretChanged() { Settings.shared.proxySecret = secretField.stringValue }
-    @objc private func intervalChanged() { Settings.shared.proxyConnectionsInterval = Self.intervalOptions[intervalPopup.indexOfSelectedItem].value }
-    @objc private func hideOfflineChanged() { Settings.shared.proxyHideWhenOffline = hideOfflineCheckbox.state == .on }
-    @objc private func displayChanged() { Settings.shared.proxyDisplayMode = ProxyDisplayMode(rawValue: displaySegment.selectedSegment) ?? .upDown }
-    @objc private func layoutChanged() { Settings.shared.proxyLayoutStyle = LayoutStyle(rawValue: layoutSegment.selectedSegment) ?? .vertical }
-    @objc private func showLabelChanged() { Settings.shared.proxyShowLabel = showLabelCheckbox.state == .on }
-    @objc private func showModeIconChanged() { Settings.shared.proxyShowModeIcon = showModeIconCheckbox.state == .on }
+    // MARK: - Actions
+
+    @objc private func showChanged() {
+        Settings.shared.showProxy = showCheckbox.state == .on
+        updateEnabled()
+        updatePreview()
+    }
+
+    @objc private func modeChanged() {
+        Settings.shared.proxyControllerMode = ProxyControllerMode(rawValue: modeSegment.selectedSegment) ?? .unixSocket
+        updateEnabled()
+    }
+
+    @objc private func socketChanged() {
+        Settings.shared.proxySocketPath = socketPathField.stringValue
+    }
+
+    @objc private func urlChanged() {
+        Settings.shared.proxyControllerURL = urlField.stringValue
+    }
+
+    @objc private func secretChanged() {
+        Settings.shared.proxySecret = secretField.stringValue
+    }
+
+    @objc private func intervalChanged() {
+        Settings.shared.proxyConnectionsInterval = Self.proxyIntervalOptions[intervalPopup.indexOfSelectedItem].value
+    }
+
+    @objc private func hideOfflineChanged() {
+        Settings.shared.proxyHideWhenOffline = hideOfflineCheckbox.state == .on
+        updatePreview()
+    }
+
+    @objc private func displayChanged() {
+        Settings.shared.proxyDisplayMode = ProxyDisplayMode(rawValue: displaySegment.selectedSegment) ?? .upDown
+        updatePreview()
+    }
+
+    @objc private func layoutChanged() {
+        Settings.shared.proxyLayoutStyle = LayoutStyle(rawValue: layoutSegment.selectedSegment) ?? .vertical
+        updatePreview()
+    }
+
+    @objc private func showLabelChanged() {
+        Settings.shared.proxyShowLabel = showLabelCheckbox.state == .on
+        updatePreview()
+    }
+
+    @objc private func showModeIconChanged() {
+        Settings.shared.proxyShowModeIcon = showModeIconCheckbox.state == .on
+        updatePreview()
+    }
+
     @objc private func fontChanged() {
         let idx = fontPopup.indexOfSelectedItem
         Settings.shared.proxyFontName = idx == 0 ? nil : availableFonts[idx - 1]
+        updatePreview()
     }
+
     @objc private func sizeChanged() {
         Settings.shared.proxyFontSize = CGFloat(Settings.fontSizeOptions[sizePopup.indexOfSelectedItem])
+        updatePreview()
     }
+
     @objc private func decimalsChanged() {
         Settings.shared.proxyDecimals = Settings.decimalsOptions[decimalsPopup.indexOfSelectedItem]
+        updatePreview()
     }
+
     @objc private func intDigitsChanged() {
         Settings.shared.proxyIntDigits = Settings.intDigitsOptions[intDigitsPopup.indexOfSelectedItem]
+        updatePreview()
     }
+
     @objc private func unitSizeChanged() {
         let idx = unitSizePopup.indexOfSelectedItem
         Settings.shared.proxyUnitFontSize = idx == 0 ? 0 : CGFloat(Settings.fontSizeOptions[idx - 1])
+        updatePreview()
     }
-    @objc private func restoreDefaults() { Settings.shared.restoreProxyDefaults(); loadSettings() }
-    @objc private func refreshFromSettings() { loadSettings() }
+
+    @objc private func restoreDefaults() {
+        Settings.shared.restoreProxyDefaults()
+        reloadFromSettings()
+    }
 }

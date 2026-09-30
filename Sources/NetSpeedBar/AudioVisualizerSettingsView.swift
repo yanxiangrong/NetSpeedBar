@@ -1,199 +1,144 @@
 import AppKit
 
-final class AudioVisualizerSettingsView: NSView {
+final class AudioVisualizerSettingsView: SettingsFormView {
 
     private var showCheckbox: NSButton!
-    private var statusLabel: NSTextField!
     private var styleSegment: NSSegmentedControl!
     private var bandsPopup: NSPopUpButton!
+    private var fpsSegment: NSSegmentedControl!
     private var widthSlider: NSSlider!
     private var widthValueLabel: NSTextField!
     private var sensitivitySlider: NSSlider!
     private var sensitivityValueLabel: NSTextField!
     private var colorSegment: NSSegmentedControl!
     private var autoGainCheckbox: NSButton!
-    private var fpsSegment: NSSegmentedControl!
 
-    private var previewBox: NSBox!
-    private var previewSpectrumView: SpectrumView!
+    private var previewSpectrumView: SpectrumView?
     private var previewTimer: Timer?
     private var previewPhase: Double = 0
+
+    private static let bandOptions = [16, 24, 32]
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setup()
-        loadSettings()
+        reloadFromSettings()
         startPreviewAnimation()
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshFromSettings), name: .settingsDidChange, object: nil)
     }
 
-    required init?(coder: NSCoder) { fatalError() }
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     deinit {
         previewTimer?.invalidate()
-        NotificationCenter.default.removeObserver(self)
     }
 
+    // MARK: - Setup
+
     private func setup() {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-
-        showCheckbox = NSButton(checkboxWithTitle: L("Show Audio Visualizer in Menu Bar"), target: self, action: #selector(showChanged))
-        stack.addArrangedSubview(showCheckbox)
-
-        if AudioTapManager.isSupported {
-            statusLabel = NSTextField(wrappingLabelWithString: L("Captures system audio using Core Audio Process Tap (macOS 14.2+). Zero virtual drivers required."))
-            statusLabel.isEditable = false
-            statusLabel.textColor = .secondaryLabelColor
-            statusLabel.preferredMaxLayoutWidth = 460
-            stack.addArrangedSubview(statusLabel)
-        } else {
-            statusLabel = NSTextField(wrappingLabelWithString: L("Requires macOS 14.2 or newer for Core Audio Tap."))
-            statusLabel.isEditable = false
-            statusLabel.textColor = .systemOrange
-            statusLabel.preferredMaxLayoutWidth = 460
-            stack.addArrangedSubview(statusLabel)
+        // 显示开关 + 硬件/系统能力
+        showCheckbox = makeCheckbox(L("Show Audio Visualizer in Menu Bar"), target: self, action: #selector(showChanged))
+        let capabilityNote = makeNote(
+            AudioTapManager.isSupported
+                ? L("Captures system audio using Core Audio Process Tap (macOS 14.2+). Zero virtual drivers required.")
+                : L("Requires macOS 14.2 or newer for Core Audio Tap.")
+        )
+        if !AudioTapManager.isSupported {
+            capabilityNote.textColor = .systemOrange
         }
+        addSection(title: L("General"), rows: [showCheckbox, capabilityNote])
 
-        // 实时预览框
-        let previewRow = makeRow(L("Preview:"))
-        previewBox = NSBox()
-        previewBox.boxType = .custom
-        previewBox.fillColor = NSColor.controlBackgroundColor.withAlphaComponent(0.6)
-        previewBox.borderColor = NSColor.separatorColor
-        previewBox.borderWidth = 1
-        previewBox.cornerRadius = 6
-        previewBox.translatesAutoresizingMaskIntoConstraints = false
-        previewBox.widthAnchor.constraint(equalToConstant: 240).isActive = true
-        previewBox.heightAnchor.constraint(equalToConstant: 36).isActive = true
-
-        previewSpectrumView = SpectrumView(frame: NSRect(x: 10, y: 4, width: 220, height: 28))
-        previewSpectrumView.translatesAutoresizingMaskIntoConstraints = false
-        previewBox.addSubview(previewSpectrumView)
-        NSLayoutConstraint.activate([
-            previewSpectrumView.centerXAnchor.constraint(equalTo: previewBox.centerXAnchor),
-            previewSpectrumView.centerYAnchor.constraint(equalTo: previewBox.centerYAnchor),
-            previewSpectrumView.widthAnchor.constraint(equalToConstant: 220),
-            previewSpectrumView.heightAnchor.constraint(equalToConstant: 28),
-        ])
-        previewRow.addArrangedSubview(previewBox)
-        stack.addArrangedSubview(previewRow)
-
-        // 样式选择
-        let styleRow = makeRow(L("Visualizer Style:"))
-        styleSegment = NSSegmentedControl(
-            labels: [L("Spectrum (Bars)"), L("Mirror Spectrum"), L("Waveform"), L("Minimal")],
-            trackingMode: .selectOne,
+        // 内容样式
+        styleSegment = makeSegmented(
+            [L("Spectrum (Bars)"), L("Mirror Spectrum"), L("Waveform"), L("Minimal")],
             target: self,
             action: #selector(styleChanged)
         )
-        styleRow.addArrangedSubview(styleSegment)
-        stack.addArrangedSubview(styleRow)
-
-        // 色彩模式
-        let colorRow = makeRow(L("Color Mode:"))
-        colorSegment = NSSegmentedControl(
-            labels: [L("System Monochrome"), L("Frequency Gradient"), L("Accent Color")],
-            trackingMode: .selectOne,
+        colorSegment = makeSegmented(
+            [L("System Monochrome"), L("Frequency Gradient"), L("Accent Color")],
             target: self,
             action: #selector(colorChanged)
         )
-        colorRow.addArrangedSubview(colorSegment)
-        stack.addArrangedSubview(colorRow)
+        addSection(title: L("Content"), rows: [
+            makeRow(L("Visualizer Style:"), control: styleSegment),
+            makeRow(L("Color Mode:"), control: colorSegment),
+        ])
 
-        // 频段数
-        let bandsRow = makeRow(L("Bands:"))
-        bandsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for b in [16, 24, 32] {
-            bandsPopup.addItem(withTitle: "\(b)")
-        }
-        bandsPopup.target = self
-        bandsPopup.action = #selector(bandsChanged)
-        bandsRow.addArrangedSubview(bandsPopup)
+        // 布局：宽度
+        widthSlider = makeSlider(value: 80, minValue: 40, maxValue: 180, width: 160, action: #selector(widthChanged))
+        widthValueLabel = makeLabel("80 px")
+        let widthRow = makeRow(L("Width (px):"), control: widthSlider)
+        widthRow.addArrangedSubview(widthValueLabel)
+
+        sensitivitySlider = makeSlider(value: 1.2, minValue: 0.5, maxValue: 3.0, width: 160, action: #selector(sensitivityChanged))
+        sensitivityValueLabel = makeLabel("1.2x")
+        let sensitivityRow = makeRow(L("Sensitivity:"), control: sensitivitySlider)
+        sensitivityRow.addArrangedSubview(sensitivityValueLabel)
+
+        addSection(title: L("Layout"), rows: [widthRow, sensitivityRow])
+
+        // 频段数 + 自动增益
+        bandsPopup = makePopup(target: self, action: #selector(bandsChanged))
+        for b in Self.bandOptions { bandsPopup.addItem(withTitle: "\(b)") }
+        autoGainCheckbox = makeCheckbox(L("Auto Gain Control"), target: self, action: #selector(autoGainChanged))
+        addSection(title: L("Bands:"), rows: [
+            makeRow(L("Bands:"), control: bandsPopup),
+            autoGainCheckbox,
+        ])
 
         // 刷新率
-        bandsRow.addArrangedSubview(makeLabel(L("Refresh Rate:")))
-        fpsSegment = NSSegmentedControl(
-            labels: [L("30 FPS"), L("60 FPS")],
-            trackingMode: .selectOne,
+        fpsSegment = makeSegmented(
+            [L("30 FPS"), L("60 FPS")],
             target: self,
             action: #selector(fpsChanged)
         )
-        bandsRow.addArrangedSubview(fpsSegment)
-        stack.addArrangedSubview(bandsRow)
+        addSection(title: L("Update Interval:"), rows: [
+            makeRow(L("Refresh Rate:"), control: fpsSegment),
+        ])
 
-        // 宽度调节
-        let widthRow = makeRow(L("Width (px):"))
-        widthSlider = NSSlider(value: 80, minValue: 40, maxValue: 180, target: self, action: #selector(widthChanged))
-        widthSlider.translatesAutoresizingMaskIntoConstraints = false
-        widthSlider.widthAnchor.constraint(equalToConstant: 160).isActive = true
-        widthRow.addArrangedSubview(widthSlider)
-
-        widthValueLabel = makeLabel("80 px")
-        widthRow.addArrangedSubview(widthValueLabel)
-        stack.addArrangedSubview(widthRow)
-
-        // 灵敏度调节
-        let sensRow = makeRow(L("Sensitivity:"))
-        sensitivitySlider = NSSlider(value: 1.2, minValue: 0.5, maxValue: 3.0, target: self, action: #selector(sensitivityChanged))
-        sensitivitySlider.translatesAutoresizingMaskIntoConstraints = false
-        sensitivitySlider.widthAnchor.constraint(equalToConstant: 160).isActive = true
-        sensRow.addArrangedSubview(sensitivitySlider)
-
-        sensitivityValueLabel = makeLabel("1.2x")
-        sensRow.addArrangedSubview(sensitivityValueLabel)
-        stack.addArrangedSubview(sensRow)
-
-        // 自动增益
-        autoGainCheckbox = NSButton(checkboxWithTitle: L("Auto Gain Control"), target: self, action: #selector(autoGainChanged))
-        stack.addArrangedSubview(autoGainCheckbox)
-
-        // 底部重置按钮
-        let resetBtn = NSButton(title: L("Restore Defaults"), target: self, action: #selector(restoreDefaults))
-        resetBtn.bezelStyle = .rounded
-        stack.addArrangedSubview(resetBtn)
+        // 预览：用真实的 SpectrumView 做动画演示（放在恢复默认之前）
+        installSpectrumPreview()
+        addRestoreButton(action: #selector(restoreDefaults))
     }
 
-    private func makeRow(_ labelText: String) -> NSStackView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.spacing = 8
-        row.alignment = .centerY
-        let label = makeLabel(labelText)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.widthAnchor.constraint(equalToConstant: 120).isActive = true
-        row.addArrangedSubview(label)
-        return row
+    /// 在基类预览框内放入真实的 SpectrumView，按当前设置做动画。
+    ///
+    /// 频谱没有固定样例数据，用合成波形驱动，便于观察样式/色彩/频段变化。
+    private func installSpectrumPreview() {
+        let spectrum = SpectrumView(frame: .zero)
+        spectrum.translatesAutoresizingMaskIntoConstraints = false
+        previewSpectrumView = spectrum
+
+        clearPreview()
+        previewArea.addSubview(spectrum)
+        NSLayoutConstraint.activate([
+            spectrum.centerXAnchor.constraint(equalTo: previewArea.centerXAnchor),
+            spectrum.centerYAnchor.constraint(equalTo: previewArea.centerYAnchor),
+            spectrum.topAnchor.constraint(greaterThanOrEqualTo: previewArea.topAnchor, constant: 6),
+            spectrum.bottomAnchor.constraint(lessThanOrEqualTo: previewArea.bottomAnchor, constant: -6),
+            spectrum.widthAnchor.constraint(lessThanOrEqualTo: previewArea.widthAnchor, constant: -24),
+        ])
+        updatePreviewConfiguration()
     }
 
-    private func makeLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.isEditable = false
-        label.isBordered = false
-        label.backgroundColor = .clear
-        return label
+    private func makeSlider(value: Double, minValue: Double, maxValue: Double, width: CGFloat, action: Selector) -> NSSlider {
+        let slider = NSSlider(value: value, minValue: minValue, maxValue: maxValue, target: self, action: action)
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.widthAnchor.constraint(equalToConstant: width).isActive = true
+        return slider
     }
 
-    private func loadSettings() {
+    // MARK: - Settings
+
+    override func loadSettings() {
         let s = Settings.shared
+
         showCheckbox.state = s.showAudioVisualizer ? .on : .off
         styleSegment.selectedSegment = s.audioVisualizerStyle.rawValue
         colorSegment.selectedSegment = s.audioVisualizerColorMode.rawValue
 
-        let bIndex = [16, 24, 32].firstIndex(of: s.audioVisualizerBands) ?? 1
-        bandsPopup.selectItem(at: bIndex)
-
+        bandsPopup.selectItem(at: Self.bandOptions.firstIndex(of: s.audioVisualizerBands) ?? 1)
         fpsSegment.selectedSegment = (s.audioVisualizerFPS == 60) ? 1 : 0
 
         widthSlider.doubleValue = Double(s.audioVisualizerWidth)
@@ -204,13 +149,40 @@ final class AudioVisualizerSettingsView: NSView {
 
         autoGainCheckbox.state = s.audioVisualizerAutoGain ? .on : .off
 
+        updateEnabled()
         updatePreviewConfiguration()
     }
 
+    override func updatePreview() {
+        // 频谱预览是动画，不在此处重建；设置变更已在 loadSettings 中同步到 SpectrumView。
+    }
+
+    // MARK: - Dependent state
+
+    private func updateEnabled() {
+        // Core Audio Tap 不可用时整个组件无法工作
+        let enabled = AudioTapManager.isSupported
+        showCheckbox.isEnabled = enabled
+        let on = enabled && showCheckbox.state == .on
+
+        styleSegment.isEnabled = on
+        colorSegment.isEnabled = on
+        bandsPopup.isEnabled = on
+        fpsSegment.isEnabled = on
+        widthSlider.isEnabled = on
+        sensitivitySlider.isEnabled = on
+        autoGainCheckbox.isEnabled = on
+
+        previewSpectrumView?.alphaValue = on ? 1.0 : 0.25
+    }
+
     private func updatePreviewConfiguration() {
+        guard let previewSpectrumView else { return }
         let s = Settings.shared
+        let width = min(previewArea.bounds.width > 0 ? previewArea.bounds.width - 24 : 240,
+                        CGFloat(s.audioVisualizerWidth))
         previewSpectrumView.configure(
-            width: 220,
+            width: max(40, width),
             height: 28,
             style: s.audioVisualizerStyle,
             colorMode: s.audioVisualizerColorMode,
@@ -221,7 +193,7 @@ final class AudioVisualizerSettingsView: NSView {
     private func startPreviewAnimation() {
         previewTimer?.invalidate()
         previewTimer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
+            guard let self, let spectrum = self.previewSpectrumView else { return }
             self.previewPhase += 0.08
             let bands = Settings.shared.audioVisualizerBands
             var values = [Float](repeating: 0, count: bands)
@@ -229,19 +201,17 @@ final class AudioVisualizerSettingsView: NSView {
                 let p = Double(i) / Double(bands)
                 let wave1 = sin(self.previewPhase * 2.0 + p * 6.28) * 0.4 + 0.5
                 let wave2 = cos(self.previewPhase * 3.5 - p * 3.14) * 0.3 + 0.3
-                let v = Float(max(0.05, min(1.0, (wave1 + wave2) * 0.6)))
-                values[i] = v
+                values[i] = Float(max(0.05, min(1.0, (wave1 + wave2) * 0.6)))
             }
-            self.previewSpectrumView.update(values: values, animated: false)
+            spectrum.update(values: values, animated: false)
         }
     }
 
-    @objc private func refreshFromSettings() {
-        loadSettings()
-    }
+    // MARK: - Actions
 
     @objc private func showChanged() {
         Settings.shared.showAudioVisualizer = showCheckbox.state == .on
+        updateEnabled()
     }
 
     @objc private func styleChanged() {
@@ -259,10 +229,9 @@ final class AudioVisualizerSettingsView: NSView {
     }
 
     @objc private func bandsChanged() {
-        let options = [16, 24, 32]
         let idx = bandsPopup.indexOfSelectedItem
-        if idx >= 0 && idx < options.count {
-            Settings.shared.audioVisualizerBands = options[idx]
+        if idx >= 0 && idx < Self.bandOptions.count {
+            Settings.shared.audioVisualizerBands = Self.bandOptions[idx]
             updatePreviewConfiguration()
         }
     }
@@ -275,6 +244,7 @@ final class AudioVisualizerSettingsView: NSView {
         let w = CGFloat(widthSlider.intValue)
         Settings.shared.audioVisualizerWidth = w
         widthValueLabel.stringValue = "\(Int(w)) px"
+        updatePreviewConfiguration()
     }
 
     @objc private func sensitivityChanged() {
@@ -289,6 +259,6 @@ final class AudioVisualizerSettingsView: NSView {
 
     @objc private func restoreDefaults() {
         Settings.shared.restoreAudioVisualizerDefaults()
-        loadSettings()
+        reloadFromSettings()
     }
 }

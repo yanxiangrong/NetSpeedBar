@@ -1,7 +1,8 @@
 import Foundation
 import Accelerate
+import QuartzCore
 
-/// 音频频谱分析器：使用 Accelerate/vDSP 进行 Hann 加窗、FFT 计算、对数分频与 Attack/Release 包络平滑
+/// 音频频谱分析器：使用 Accelerate/vDSP 进行 Hann 加窗、FFT 计算、对数分频与物理时间自适应 Attack/Release 包络平滑
 final class AudioFFTAnalyzer: @unchecked Sendable {
 
     static let fftSize = 2048
@@ -15,13 +16,12 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
     private var realBuffer: [Float]
     private var imagBuffer: [Float]
     private var magnitudes: [Float]
-
-    // 包络平滑状态
     private var smoothedValues: [Float] = []
     private var currentBandCount: Int = 24
 
-    // 自动增益状态
+    // 自动增益状态与物理时间基准
     private var peakTracker: Float = 0.6
+    private var lastProcessTime: Double = 0
 
     init() {
         let size = Self.fftSize
@@ -62,11 +62,17 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
             smoothedValues = [Float](repeating: 0, count: bandCount)
         }
 
+        // 计算物理时间增量 dt，并以 30 FPS (0.0333s) 为基准时间常数进行物理自适应归一化
+        let now = CACurrentMediaTime()
+        let dt = lastProcessTime > 0 ? max(0.005, min(0.1, now - lastProcessTime)) : (1.0 / 30.0)
+        lastProcessTime = now
+        let timeRatio = Float(dt / (1.0 / 30.0))
+
         let size = Self.fftSize
         let halfSize = size / 2
 
         guard ringBuffer.readLatest(count: size, into: &inputBuffer) else {
-            return decayValues()
+            return decayValues(timeRatio: timeRatio)
         }
 
         // 计算 RMS 检查静音门限（数字微弱静音）
@@ -75,7 +81,7 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
         var maxPcm: Float = 0
         vDSP_maxmgv(inputBuffer, 1, &maxPcm, vDSP_Length(size))
         if rms < 0.00003 {
-            return decayValues()
+            return decayValues(timeRatio: timeRatio)
         }
 
         // 应用加窗: windowedBuffer = inputBuffer * window
@@ -107,13 +113,15 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
         // 对数分频提取能量（含粉红噪声高频倾斜补偿与 Peak 混合）
         let rawBands = computeLogBands(bandCount: bandCount, halfSize: halfSize)
 
-        // 自动增益与灵敏度缩放
+        // 自动增益与灵敏度缩放（时间常数与刷新率解耦）
         let currentPeak = rawBands.max() ?? 0.005
         if autoGain {
             if currentPeak > peakTracker {
-                peakTracker = peakTracker * 0.35 + currentPeak * 0.65
+                let attackWeight = 1.0 - pow(0.35, timeRatio)
+                peakTracker = peakTracker * (1.0 - attackWeight) + currentPeak * attackWeight
             } else {
-                peakTracker = max(0.015, peakTracker * 0.992 + currentPeak * 0.008)
+                let agcDecay = pow(0.992, timeRatio)
+                peakTracker = max(0.015, peakTracker * agcDecay + currentPeak * (1.0 - agcDecay))
             }
         } else {
             peakTracker = 0.5
@@ -122,8 +130,11 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
         let gainFactor = autoGain ? (1.0 / max(0.02, peakTracker)) : 1.0
         let effectiveSensitivity = Float(sensitivity) * gainFactor
 
-        // 应用工业标准分贝压缩、伽马对比度与瞬态包络（PPM 弹跳动力学）
+        // 应用工业标准分贝压缩、伽马对比度与物理时间自适应下落（PPM 弹跳动力学）
         let floorDB: Float = -38.0
+        let releaseRetention = pow(0.74, timeRatio)
+        let releaseAlpha = 1.0 - releaseRetention
+
         for i in 0..<bandCount {
             let boosted = rawBands[i] * effectiveSensitivity
             let db = 20.0 * log10(max(1e-4, boosted))
@@ -136,8 +147,8 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
                 // Attack: 零延迟瞬态直达（打击乐鼓点瞬间顶峰）
                 smoothedValues[i] = norm
             } else {
-                // Release: 快速且干脆的物理衰减下落（每拍之间有明显回落空间）
-                smoothedValues[i] = oldVal * 0.74 + norm * 0.26
+                // Release: 物理时间自适应衰减下落（无论 30 还是 60 FPS 耗时均严格一致）
+                smoothedValues[i] = oldVal * releaseRetention + norm * releaseAlpha
             }
 
             if smoothedValues[i] < 0.005 {
@@ -148,10 +159,11 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
         return smoothedValues
     }
 
-    /// 对各频段进行衰减（当没有音频或静音时）
-    private func decayValues() -> [Float] {
+    /// 对各频段进行衰减（当没有音频或静音时，自适应物理时间）
+    private func decayValues(timeRatio: Float) -> [Float] {
+        let silentRetention = pow(0.72, timeRatio)
         for i in 0..<smoothedValues.count {
-            smoothedValues[i] *= 0.72
+            smoothedValues[i] *= silentRetention
             if smoothedValues[i] < 0.005 {
                 smoothedValues[i] = 0.0
             }

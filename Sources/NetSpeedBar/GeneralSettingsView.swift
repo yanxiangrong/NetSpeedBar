@@ -1,6 +1,6 @@
 import AppKit
 
-final class GeneralSettingsView: NSView {
+final class GeneralSettingsView: SettingsFormView {
 
     private var launchAtLoginCheckbox: NSButton!
     private var separateCheckbox: NSButton!
@@ -11,141 +11,8 @@ final class GeneralSettingsView: NSView {
     private var sectionGapSlider: NSSlider!
     private var sectionGapValueLabel: NSTextField!
     private var systemSpacingPopup: NSPopUpButton!
-    private var systemSpacingNote: NSTextField!
-    private var orderLabels: [NSTextField] = []
-    private var orderMoveUpButtons: [NSButton] = []
-    private var orderMoveDownButtons: [NSButton] = []
     private var orderStack: NSStackView!
     private var languagePopup: NSPopUpButton!
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setup()
-        loadSettings()
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshFromSettings), name: .settingsDidChange, object: nil)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError()
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-    }
-
-    private func setup() {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 16
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-
-        launchAtLoginCheckbox = NSButton(checkboxWithTitle: L("Launch at Login"), target: self, action: #selector(launchAtLoginChanged))
-        stack.addArrangedSubview(launchAtLoginCheckbox)
-
-        // 界面语言
-        let langRow = makeRow(L("Interface Language:"))
-        languagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        languagePopup.addItem(withTitle: L("Follow System"))
-        languagePopup.addItem(withTitle: "English")
-        languagePopup.addItem(withTitle: "简体中文")
-        languagePopup.target = self
-        languagePopup.action = #selector(languageChanged)
-        langRow.addArrangedSubview(languagePopup)
-        stack.addArrangedSubview(langRow)
-
-        let orderLabel = makeLabel(L("Component Order:"))
-        stack.addArrangedSubview(orderLabel)
-
-        orderStack = NSStackView()
-        orderStack.orientation = .vertical
-        orderStack.spacing = 4
-        stack.addArrangedSubview(orderStack)
-
-        separateCheckbox = NSButton(checkboxWithTitle: L("Show as separate menu bar items"), target: self, action: #selector(separateChanged))
-        stack.addArrangedSubview(separateCheckbox)
-
-        // 全局间距设置（符号 ↔ 数字）
-        let gapRow = makeRow("Symbol Gap:")
-        gapSlider = NSSlider(value: 4, minValue: 0, maxValue: 12, target: self, action: #selector(gapChanged))
-        gapSlider.numberOfTickMarks = 13
-        gapSlider.allowsTickMarkValuesOnly = true
-        gapSlider.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            gapSlider.widthAnchor.constraint(equalToConstant: 140),
-        ])
-        gapValueLabel = makeLabel("4 px")
-        gapRow.addArrangedSubview(gapSlider)
-        gapRow.addArrangedSubview(gapValueLabel)
-        stack.addArrangedSubview(gapRow)
-
-        // 全局间距设置（数字 ↔ 单位）
-        let unitGapRow = makeRow("Unit Gap:")
-        unitGapSlider = NSSlider(value: 4, minValue: 0, maxValue: 12, target: self, action: #selector(unitGapChanged))
-        unitGapSlider.numberOfTickMarks = 13
-        unitGapSlider.allowsTickMarkValuesOnly = true
-        unitGapSlider.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            unitGapSlider.widthAnchor.constraint(equalToConstant: 140),
-        ])
-        unitGapValueLabel = makeLabel("4 px")
-        unitGapRow.addArrangedSubview(unitGapSlider)
-        unitGapRow.addArrangedSubview(unitGapValueLabel)
-        stack.addArrangedSubview(unitGapRow)
-
-        // 全局间距设置（组件 ↔ 组件）
-        let sectionGapRow = makeRow("Component Gap:")
-        sectionGapSlider = NSSlider(value: 8, minValue: 0, maxValue: 24, target: self, action: #selector(sectionGapChanged))
-        sectionGapSlider.numberOfTickMarks = 13
-        sectionGapSlider.allowsTickMarkValuesOnly = true
-        sectionGapSlider.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            sectionGapSlider.widthAnchor.constraint(equalToConstant: 140),
-        ])
-        sectionGapValueLabel = makeLabel("8 px")
-        sectionGapRow.addArrangedSubview(sectionGapSlider)
-        sectionGapRow.addArrangedSubview(sectionGapValueLabel)
-        stack.addArrangedSubview(sectionGapRow)
-
-        // macOS 系统菜单栏项间距
-        let sysRow = makeRow(L("System Item Spacing:"))
-        systemSpacingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for v in Self.systemSpacingOptions {
-            systemSpacingPopup.addItem(withTitle: v < 0 ? L("System Default") : "\(v) px")
-        }
-        systemSpacingPopup.target = self
-        systemSpacingPopup.action = #selector(systemSpacingChanged)
-        sysRow.addArrangedSubview(systemSpacingPopup)
-        stack.addArrangedSubview(sysRow)
-
-        systemSpacingNote = NSTextField(wrappingLabelWithString: L("Applies to all menu bar apps. Log out and back in for the change to fully take effect."))
-        systemSpacingNote.isEditable = false
-        systemSpacingNote.textColor = .secondaryLabelColor
-        systemSpacingNote.preferredMaxLayoutWidth = 400
-        stack.addArrangedSubview(systemSpacingNote)
-
-        let restoreButton = NSButton(title: "Restore Defaults", target: self, action: #selector(restoreDefaults))
-        restoreButton.bezelStyle = .rounded
-        stack.addArrangedSubview(restoreButton)
-    }
-
-    private func makeRow(_ labelText: String) -> NSStackView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.spacing = 8
-        row.alignment = .centerY
-        let label = makeLabel(labelText)
-        row.addArrangedSubview(label)
-        return row
-    }
 
     private static let systemSpacingOptions: [Int] = [-1, 0, 2, 4, 6, 8, 10, 12, 16]
 
@@ -161,30 +28,153 @@ final class GeneralSettingsView: NSView {
         "audioVisualizer": "Audio Visualizer",
     ]
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+        reloadFromSettings()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    // MARK: - Setup
+
+    private func setup() {
+        // 显示开关
+        launchAtLoginCheckbox = makeCheckbox(L("Launch at Login"), target: self, action: #selector(launchAtLoginChanged))
+        separateCheckbox = makeCheckbox(L("Show as separate menu bar items"), target: self, action: #selector(separateChanged))
+        addSection(title: L("General"), rows: [launchAtLoginCheckbox, separateCheckbox])
+
+        // 内容样式：组件顺序
+        orderStack = NSStackView()
+        orderStack.orientation = .vertical
+        orderStack.alignment = .leading
+        orderStack.spacing = 4
+        let orderNote = makeNote(L("Drag to reorder. Toggle each component in its own tab."))
+        let orderContainer = NSStackView()
+        orderContainer.orientation = .vertical
+        orderContainer.alignment = .leading
+        orderContainer.spacing = Self.rowSpacing
+        orderContainer.addArrangedSubview(orderStack)
+        orderContainer.addArrangedSubview(orderNote)
+        addSection(title: L("Component Order:"), content: orderContainer)
+
+        // 布局：全局间距
+        gapSlider = makeTickSlider(0...12, value: 4, action: #selector(gapChanged))
+        gapValueLabel = makeLabel("4 px")
+        let gapRow = makeRow(L("Symbol Gap:"), control: gapSlider)
+        gapRow.addArrangedSubview(gapValueLabel)
+
+        unitGapSlider = makeTickSlider(0...12, value: 4, action: #selector(unitGapChanged))
+        unitGapValueLabel = makeLabel("4 px")
+        let unitGapRow = makeRow(L("Unit Gap:"), control: unitGapSlider)
+        unitGapRow.addArrangedSubview(unitGapValueLabel)
+
+        sectionGapSlider = makeTickSlider(0...24, value: 8, action: #selector(sectionGapChanged))
+        sectionGapValueLabel = makeLabel("8 px")
+        let sectionGapRow = makeRow(L("Component Gap:"), control: sectionGapSlider)
+        sectionGapRow.addArrangedSubview(sectionGapValueLabel)
+
+        systemSpacingPopup = makePopup(target: self, action: #selector(systemSpacingChanged))
+        for v in Self.systemSpacingOptions {
+            systemSpacingPopup.addItem(withTitle: v < 0 ? L("System Default") : "\(v) px")
+        }
+        let systemSpacingNote = makeNote(L("Applies to all menu bar apps. Log out and back in for the change to fully take effect."))
+
+        let layoutContainer = NSStackView()
+        layoutContainer.orientation = .vertical
+        layoutContainer.alignment = .leading
+        layoutContainer.spacing = Self.rowSpacing
+        layoutContainer.addArrangedSubview(gapRow)
+        layoutContainer.addArrangedSubview(unitGapRow)
+        layoutContainer.addArrangedSubview(sectionGapRow)
+        layoutContainer.addArrangedSubview(makeRow(L("System Item Spacing:"), control: systemSpacingPopup))
+        layoutContainer.addArrangedSubview(systemSpacingNote)
+        addSection(title: L("Layout"), content: layoutContainer)
+
+        // 语言
+        languagePopup = makePopup(target: self, action: #selector(languageChanged))
+        languagePopup.addItems(withTitles: [L("Follow System"), L("English"), "简体中文"])
+        addSection(title: L("Language"), rows: [
+            makeRow(L("Interface Language:"), control: languagePopup),
+            makeNote(L("Language changes apply immediately across the app.")),
+        ])
+
+        addRestoreButton(action: #selector(restoreDefaults))
+    }
+
+    private func makeTickSlider(_ range: ClosedRange<Int>, value: Double, action: Selector) -> NSSlider {
+        let slider = NSSlider(value: value, minValue: Double(range.lowerBound), maxValue: Double(range.upperBound), target: self, action: action)
+        slider.numberOfTickMarks = range.count
+        slider.allowsTickMarkValuesOnly = true
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        return slider
+    }
+
+    // MARK: - Settings
+
+    override func loadSettings() {
+        let s = Settings.shared
+
+        launchAtLoginCheckbox.state = LaunchAtLoginManager.isEnabled ? .on : .off
+        separateCheckbox.state = s.separateComponents ? .on : .off
+
+        switch s.appLanguage {
+        case .system: languagePopup.selectItem(at: 0)
+        case .english: languagePopup.selectItem(at: 1)
+        case .chinese: languagePopup.selectItem(at: 2)
+        }
+
+        gapSlider.doubleValue = Double(s.componentGap)
+        gapValueLabel.stringValue = "\(Int(s.componentGap)) px"
+        unitGapSlider.doubleValue = Double(s.unitGap)
+        unitGapValueLabel.stringValue = "\(Int(s.unitGap)) px"
+        sectionGapSlider.doubleValue = Double(s.sectionGap)
+        sectionGapValueLabel.stringValue = "\(Int(s.sectionGap)) px"
+
+        let spacingIdx = Self.systemSpacingOptions.firstIndex(of: s.systemItemSpacing) ?? 0
+        systemSpacingPopup.selectItem(at: spacingIdx)
+
+        rebuildOrderUI()
+    }
+
+    override func updatePreview() {
+        // 分离为独立菜单栏项时没有"组合"概念，预览无意义
+        if Settings.shared.separateComponents {
+            setPreviewMessage(L("Not available"))
+            return
+        }
+        if let image = ComponentPreview.combined() {
+            setPreviewImage(image)
+        } else {
+            setPreviewMessage(L("Not available"))
+        }
+    }
+
+    // MARK: - Component order UI
+
     private func rebuildOrderUI() {
         for view in orderStack.arrangedSubviews {
             orderStack.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
-        orderLabels.removeAll()
-        orderMoveUpButtons.removeAll()
-        orderMoveDownButtons.removeAll()
 
         let order = Settings.shared.componentOrder
         for (i, id) in order.enumerated() {
             let row = NSStackView()
             row.orientation = .horizontal
-            row.spacing = 8
+            row.spacing = Self.controlSpacing
             row.alignment = .centerY
 
             let name = Self.componentNames[id].map { L($0) } ?? id
             let label = makeLabel(name)
-            label.translatesAutoresizingMaskIntoConstraints = false
+            label.alignment = .right
             NSLayoutConstraint.activate([
-                label.widthAnchor.constraint(equalToConstant: 120),
+                label.widthAnchor.constraint(equalToConstant: Self.labelColumnWidth),
             ])
             row.addArrangedSubview(label)
-            orderLabels.append(label)
 
             let upBtn = NSButton(title: "▲", target: self, action: #selector(orderMoveUp(_:)))
             upBtn.bezelStyle = .smallSquare
@@ -192,7 +182,6 @@ final class GeneralSettingsView: NSView {
             upBtn.isEnabled = i > 0
             upBtn.controlSize = .mini
             row.addArrangedSubview(upBtn)
-            orderMoveUpButtons.append(upBtn)
 
             let downBtn = NSButton(title: "▼", target: self, action: #selector(orderMoveDown(_:)))
             downBtn.bezelStyle = .smallSquare
@@ -200,38 +189,9 @@ final class GeneralSettingsView: NSView {
             downBtn.isEnabled = i < order.count - 1
             downBtn.controlSize = .mini
             row.addArrangedSubview(downBtn)
-            orderMoveDownButtons.append(downBtn)
 
             orderStack.addArrangedSubview(row)
         }
-    }
-
-    private func makeLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.isEditable = false
-        label.isBordered = false
-        label.backgroundColor = .clear
-        return label
-    }
-
-    private func loadSettings() {
-        launchAtLoginCheckbox.state = LaunchAtLoginManager.isEnabled ? .on : .off
-        separateCheckbox.state = Settings.shared.separateComponents ? .on : .off
-        let s = Settings.shared
-        switch s.appLanguage {
-        case .system: languagePopup.selectItem(at: 0)
-        case .english: languagePopup.selectItem(at: 1)
-        case .chinese: languagePopup.selectItem(at: 2)
-        }
-        gapSlider.doubleValue = Double(s.componentGap)
-        gapValueLabel.stringValue = "\(Int(s.componentGap)) px"
-        unitGapSlider.doubleValue = Double(s.unitGap)
-        unitGapValueLabel.stringValue = "\(Int(s.unitGap)) px"
-        sectionGapSlider.doubleValue = Double(s.sectionGap)
-        sectionGapValueLabel.stringValue = "\(Int(s.sectionGap)) px"
-        let spacingIdx = Self.systemSpacingOptions.firstIndex(of: s.systemItemSpacing) ?? 0
-        systemSpacingPopup.selectItem(at: spacingIdx)
-        rebuildOrderUI()
     }
 
     // MARK: - Actions
@@ -265,6 +225,7 @@ final class GeneralSettingsView: NSView {
 
     @objc private func separateChanged() {
         Settings.shared.separateComponents = separateCheckbox.state == .on
+        updatePreview()
     }
 
     @objc private func languageChanged() {
@@ -299,10 +260,6 @@ final class GeneralSettingsView: NSView {
 
     @objc private func restoreDefaults() {
         Settings.shared.restoreGeneralDefaults()
-        loadSettings()
-    }
-
-    @objc private func refreshFromSettings() {
-        loadSettings()
+        reloadFromSettings()
     }
 }

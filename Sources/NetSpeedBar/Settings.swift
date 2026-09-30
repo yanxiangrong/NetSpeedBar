@@ -151,6 +151,7 @@ final class Settings {
             "sectionGap": 8.0,
             "systemItemSpacing": -1,
             "updateInterval": 2.0,
+            "showNetwork": true,
             "showCPU": false,
             "cpuDisplayMode": CPUDisplayMode.coreGrid.rawValue,
             "coreColorStyle": CoreColorStyle.fill.rawValue,
@@ -401,6 +402,13 @@ final class Settings {
     var updateInterval: Double {
         get { defaults.double(forKey: "updateInterval") }
         set { defaults.set(newValue, forKey: "updateInterval"); postChange() }
+    }
+
+    // MARK: - Network Settings
+
+    var showNetwork: Bool {
+        get { defaults.bool(forKey: "showNetwork") }
+        set { defaults.set(newValue, forKey: "showNetwork"); postChange() }
     }
 
     // MARK: - CPU Settings
@@ -947,7 +955,7 @@ final class Settings {
     }
 
     func restoreNetworkDefaults() {
-        for key in ["symbolStyle", "customUpSymbol", "customDownSymbol", "blinkEnabled", "blinkSpeed", "layoutStyle", "networkLayoutStyle", "fontName", "fontSize", "networkDecimals", "networkIntDigits", "networkUnitFontSize", "updateInterval"] {
+        for key in ["showNetwork", "symbolStyle", "customUpSymbol", "customDownSymbol", "blinkEnabled", "blinkSpeed", "layoutStyle", "networkLayoutStyle", "fontName", "fontSize", "networkDecimals", "networkIntDigits", "networkUnitFontSize", "updateInterval"] {
             defaults.removeObject(forKey: key)
         }
         postChange()

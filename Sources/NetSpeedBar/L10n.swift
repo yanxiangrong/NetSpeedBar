@@ -51,6 +51,13 @@ enum L10n {
 
         // Common
         "Restore Defaults": "恢复默认",
+        "Preview": "预览",
+        "Appearance": "外观",
+        "Content": "内容",
+        "Permissions": "权限",
+        "Layout": "布局",
+        "Not available": "不可用",
+        "Show network speed in the menu bar": "在菜单栏显示网络速度",
         "Font:": "字体：",
         "Size:": "字号：",
         "Decimals:": "小数位：",
@@ -65,6 +72,9 @@ enum L10n {
         "System Monospace": "系统等宽字体",
         "Icon + Value stacked": "图标+数值（上下）",
         "Side by side": "并排（左右）",
+        "Arrow (↑↓)": "箭头 (↑↓)",
+        "Hollow Dot (○)": "空心圆 (○)",
+        "Solid Dot (●)": "实心圆 (●)",
         "Show icon": "显示图标",
         "Quit NetSpeedBar": "退出 NetSpeedBar",
         "Settings…": "设置…",
@@ -118,6 +128,14 @@ enum L10n {
         "Show Power in Menu Bar": "在菜单栏显示电源",
         "Show Battery Power in Menu Bar": "在菜单栏显示电池功率",
         "No battery detected on this Mac. The battery power component will stay hidden.": "此 Mac 未检测到电池，电池功率组件将保持隐藏。",
+        "Charging Icon:": "充电图标：",
+        "Bolt": "闪电",
+        "Bolt H": "横闪电",
+        "Plug Side": "插头（侧视）",
+        "Plug Front": "插头（正视）",
+        "None": "无",
+        "Output:": "输出：",
+        "Open Sound Settings…": "打开声音设置…",
         "Power Source:": "电源指标：",
         "Battery": "电池",
         "Adapter": "适配器",
@@ -164,6 +182,9 @@ enum L10n {
 
         // Wi-Fi
         "Show Wi-Fi in Menu Bar": "在菜单栏显示 Wi-Fi",
+        "No Wi-Fi hardware detected. The Wi-Fi component will stay hidden.": "未检测到 Wi-Fi 硬件，Wi-Fi 组件将保持隐藏。",
+        "Wi-Fi updates automatically on system events (power, connection, signal changes).": "Wi-Fi 会在系统事件（开关、连接、信号变化）时自动更新。",
+        "Denied — enable in System Settings": "已拒绝 — 请在系统设置中开启",
         "Signal Value:": "信号值：",
         "Bars": "格数",
         "Percent": "百分比",
@@ -187,6 +208,7 @@ enum L10n {
         "Request Location Access": "请求位置权限",
         "Granted": "已授权",
         "Not granted": "未授权",
+        "macOS requires Location access to read nearby network names for the scan/connect menu.": "macOS 需要位置权限才能读取附近网络名称，用于扫描/连接菜单。",
 
         // Volume
         "Show Volume in Menu Bar": "在菜单栏显示音量",
@@ -201,6 +223,16 @@ enum L10n {
 
         // Proxy
         "Show Proxy in Menu Bar": "在菜单栏显示代理",
+        "Show Proxy Speed in Menu Bar": "在菜单栏显示代理速度",
+        "Reads live traffic from a mihomo (Clash) core via its RESTful API (e.g. Clash Verge Rev, Mihomo Party).": "通过 RESTful API 读取 mihomo (Clash) 内核的实时流量（如 Clash Verge Rev、Mihomo Party）。",
+        "Connection:": "连接方式：",
+        "Socket Path:": "Socket 路径：",
+        "Controller URL:": "控制器地址：",
+        "Secret:": "密钥：",
+        "optional API secret": "可选的 API 密钥",
+        "Hide component when disconnected": "未连接时隐藏组件",
+        "Poll Interval:": "轮询间隔：",
+        "HTTP (TCP)": "HTTP (TCP)",
         "Controller:": "控制器：",
         "Unix Socket": "Unix Socket",
         "TCP": "TCP",

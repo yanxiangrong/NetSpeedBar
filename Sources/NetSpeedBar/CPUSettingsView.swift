@@ -1,18 +1,17 @@
 import AppKit
 
-final class CPUSettingsView: NSView {
+final class CPUSettingsView: SettingsFormView {
 
     private var showCheckbox: NSButton!
     private var displayModeSegment: NSSegmentedControl!
-    private var layoutLabel: NSTextField!
+    private var layoutRow: NSStackView!
     private var layoutSegment: NSSegmentedControl!
-    private var colorStyleLabel: NSTextField!
+    private var colorStyleRow: NSStackView!
     private var colorStyleSegment: NSSegmentedControl!
-    private var gridRowsLabel: NSTextField!
+    private var gridRowsRow: NSStackView!
     private var gridRowsPopup: NSPopUpButton!
-    private var pWidthLabel: NSTextField!
+    private var widthRow: NSStackView!
     private var pWidthPopup: NSPopUpButton!
-    private var eWidthLabel: NSTextField!
     private var eWidthPopup: NSPopUpButton!
     private var intervalPopup: NSPopUpButton!
     private var fontPopup: NSPopUpButton!
@@ -20,8 +19,10 @@ final class CPUSettingsView: NSView {
     private var decimalsPopup: NSPopUpButton!
     private var intDigitsPopup: NSPopUpButton!
     private var unitSizePopup: NSPopUpButton!
+    private var availableFonts: [String] = []
 
-    private static let intervalOptions: [(label: String, value: Double)] = [
+    /// CPU 采样较慢，刷新间隔选项比其他组件更长
+    private static let cpuIntervalOptions: [(label: String, value: Double)] = [
         ("0.25s", 0.25), ("0.5s", 0.5), ("0.75s", 0.75),
         ("1s", 1.0), ("1.5s", 1.5), ("2s", 2.0),
         ("3s", 3.0), ("4s", 4.0), ("5s", 5.0),
@@ -30,228 +31,152 @@ final class CPUSettingsView: NSView {
         ("10 min", 600.0), ("15 min", 900.0),
     ]
 
-    private var availableFonts: [String] = []
-
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setup()
-        loadSettings()
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshFromSettings), name: .settingsDidChange, object: nil)
+        reloadFromSettings()
     }
 
     required init?(coder: NSCoder) {
-        fatalError()
+        fatalError("init(coder:) has not been implemented")
     }
 
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-    }
+    // MARK: - Setup
 
     private func setup() {
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 16
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        // 显示开关
+        showCheckbox = makeCheckbox(L("Show CPU Usage in Menu Bar"), target: self, action: #selector(showChanged))
+        addSection(title: L("General"), rows: [showCheckbox])
+
+        // 内容样式
+        displayModeSegment = makeSegmented(
+            [L("Core Grid"), L("Percentage")],
+            target: self,
+            action: #selector(displayModeChanged)
+        )
+        colorStyleSegment = makeSegmented(
+            [L("Fill"), L("Color Gradient")],
+            target: self,
+            action: #selector(colorStyleChanged)
+        )
+        colorStyleRow = makeRow(L("Color Style:"), control: colorStyleSegment)
+
+        let note = makeNote(L("Core Grid shows a small square for each CPU core. Percentage shows overall CPU utilization."))
+
+        addSection(title: L("Content"), rows: [
+            makeRow(L("Display Mode:"), control: displayModeSegment),
+            colorStyleRow,
+            note,
         ])
 
-        showCheckbox = NSButton(checkboxWithTitle: L("Show CPU Usage in Menu Bar"), target: self, action: #selector(showChanged))
-        stack.addArrangedSubview(showCheckbox)
+        // 布局
+        layoutSegment = makeSegmented(
+            [L("Vertical"), L("Horizontal")],
+            target: self,
+            action: #selector(layoutChanged)
+        )
+        layoutRow = makeRow(L("Layout:"), control: layoutSegment)
 
-        let modeRow = makeRow(L("Display Mode:"))
-        displayModeSegment = NSSegmentedControl(labels: [L("Core Grid"), L("Percentage")], trackingMode: .selectOne, target: self, action: #selector(displayModeChanged))
-        modeRow.addArrangedSubview(displayModeSegment)
-        stack.addArrangedSubview(modeRow)
+        gridRowsPopup = makePopup(target: self, action: #selector(gridRowsChanged))
+        for n in 1...4 { gridRowsPopup.addItem(withTitle: "\(n)") }
+        gridRowsRow = makeRow(L("Grid Rows:"), control: gridRowsPopup)
 
-        let layoutRow = makeRow(L("Layout:"))
-        layoutLabel = (layoutRow.arrangedSubviews.first as! NSTextField)
-        layoutSegment = NSSegmentedControl(labels: [L("Vertical"), L("Horizontal")], trackingMode: .selectOne, target: self, action: #selector(layoutChanged))
-        layoutRow.addArrangedSubview(layoutSegment)
-        stack.addArrangedSubview(layoutRow)
-
-        let colorRow = NSStackView()
-        colorRow.orientation = .horizontal
-        colorRow.spacing = 8
-        colorRow.alignment = .centerY
-        colorStyleLabel = NSTextField(labelWithString: L("Color Style:"))
-        colorStyleLabel.isEditable = false
-        colorStyleLabel.isBordered = false
-        colorStyleLabel.backgroundColor = .clear
-        colorRow.addArrangedSubview(colorStyleLabel)
-        colorStyleSegment = NSSegmentedControl(labels: [L("Fill"), L("Color Gradient")], trackingMode: .selectOne, target: self, action: #selector(colorStyleChanged))
-        colorRow.addArrangedSubview(colorStyleSegment)
-        stack.addArrangedSubview(colorRow)
-
-        let gridRowsRow = makeRow(L("Grid Rows:"))
-        gridRowsLabel = (gridRowsRow.arrangedSubviews.first as! NSTextField)
-        gridRowsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for n in 1...4 {
-            gridRowsPopup.addItem(withTitle: "\(n)")
-        }
-        gridRowsPopup.target = self
-        gridRowsPopup.action = #selector(gridRowsChanged)
-        gridRowsRow.addArrangedSubview(gridRowsPopup)
-        stack.addArrangedSubview(gridRowsRow)
-
-        // 核心块宽度（像素）：大核心 / 小核心分别设置
-        let widthRow = makeRow(L("P-Core Width:"))
-        pWidthLabel = (widthRow.arrangedSubviews.first as! NSTextField)
-        pWidthPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        pWidthPopup = makePopup(target: self, action: #selector(pWidthChanged))
         for w in Settings.coreWidthOptions { pWidthPopup.addItem(withTitle: "\(w)px") }
-        pWidthPopup.target = self
-        pWidthPopup.action = #selector(pWidthChanged)
-        widthRow.addArrangedSubview(pWidthPopup)
-        eWidthLabel = makeLabel(L("E-Core Width:"))
-        widthRow.addArrangedSubview(eWidthLabel)
-        eWidthPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        eWidthPopup = makePopup(target: self, action: #selector(eWidthChanged))
         for w in Settings.coreWidthOptions { eWidthPopup.addItem(withTitle: "\(w)px") }
-        eWidthPopup.target = self
-        eWidthPopup.action = #selector(eWidthChanged)
+        widthRow = makeRow(L("P-Core Width:"), control: pWidthPopup)
+        widthRow.addArrangedSubview(makeLabel(L("E-Core Width:")))
         widthRow.addArrangedSubview(eWidthPopup)
-        stack.addArrangedSubview(widthRow)
 
-        // Update Interval
-        let intervalRow = makeRow(L("Update Interval:"))
-        intervalPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for interval in Self.intervalOptions {
-            intervalPopup.addItem(withTitle: interval.label)
-        }
-        intervalPopup.target = self
-        intervalPopup.action = #selector(intervalChanged)
-        intervalRow.addArrangedSubview(intervalPopup)
-        stack.addArrangedSubview(intervalRow)
+        addSection(title: L("Layout"), rows: [
+            layoutRow, gridRowsRow, widthRow,
+        ])
 
-        // Font
-        let fontRow = makeRow(L("Font:"))
-        fontPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        // 字体与精度
+        let font = makeFontRow(
+            target: self,
+            fontAction: #selector(fontChanged),
+            sizeAction: #selector(sizeChanged)
+        )
+        fontPopup = font.fontPopup
+        sizePopup = font.sizePopup
+        availableFonts = font.availableFonts
 
-        availableFonts = []
-        fontPopup.addItem(withTitle: "System Monospace")
-        let manager = NSFontManager.shared
-        let monoFonts = (manager.availableFontNames(with: .fixedPitchFontMask) ?? []).sorted()
-        var uniqueFamilies: [String] = []
-        for fontName in monoFonts {
-            if let font = NSFont(name: fontName, size: 12) {
-                let family = font.familyName ?? fontName
-                if !uniqueFamilies.contains(family) {
-                    uniqueFamilies.append(family)
-                }
-            }
-        }
-        for family in uniqueFamilies {
-            fontPopup.addItem(withTitle: family)
-            availableFonts.append(family)
-        }
+        let precision = makePrecisionRow(
+            target: self,
+            decimalsAction: #selector(decimalsChanged),
+            intDigitsAction: #selector(intDigitsChanged),
+            unitSizeAction: #selector(unitSizeChanged)
+        )
+        decimalsPopup = precision.decimalsPopup
+        intDigitsPopup = precision.intDigitsPopup
+        unitSizePopup = precision.unitSizePopup
 
-        fontPopup.target = self
-        fontPopup.action = #selector(fontChanged)
-        fontRow.addArrangedSubview(fontPopup)
+        addSection(title: L("Appearance"), rows: [font.row, precision.row])
 
-        let sizeLabel = makeLabel(L("Size:"))
-        fontRow.addArrangedSubview(sizeLabel)
-        sizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for size in Settings.fontSizeOptions { sizePopup.addItem(withTitle: "\(size)") }
-        sizePopup.target = self
-        sizePopup.action = #selector(sizeChanged)
-        fontRow.addArrangedSubview(sizePopup)
-        stack.addArrangedSubview(fontRow)
+        // 刷新间隔
+        let interval = makeOptionRow(
+            L("Update Interval:"),
+            items: Self.cpuIntervalOptions.map { $0.label },
+            target: self,
+            action: #selector(intervalChanged)
+        )
+        intervalPopup = interval.popup
+        addSection(title: L("Update Interval:"), rows: [interval.row])
 
-        let precisionRow = makeRow(L("Decimals:"))
-        decimalsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for d in Settings.decimalsOptions { decimalsPopup.addItem(withTitle: decimalsOptionLabel(d)) }
-        decimalsPopup.target = self
-        decimalsPopup.action = #selector(decimalsChanged)
-        precisionRow.addArrangedSubview(decimalsPopup)
-        precisionRow.addArrangedSubview(makeLabel(L("Int Digits:")))
-        intDigitsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for n in Settings.intDigitsOptions { intDigitsPopup.addItem(withTitle: "\(n)") }
-        intDigitsPopup.target = self
-        intDigitsPopup.action = #selector(intDigitsChanged)
-        precisionRow.addArrangedSubview(intDigitsPopup)
-        precisionRow.addArrangedSubview(makeLabel(L("Unit Size:")))
-        unitSizePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-        unitSizePopup.addItem(withTitle: L("Same"))
-        for size in Settings.fontSizeOptions { unitSizePopup.addItem(withTitle: "\(size)") }
-        unitSizePopup.target = self
-        unitSizePopup.action = #selector(unitSizeChanged)
-        precisionRow.addArrangedSubview(unitSizePopup)
-        stack.addArrangedSubview(precisionRow)
-
-        let desc = NSTextField(wrappingLabelWithString: L("Core Grid shows a small square for each CPU core. Percentage shows overall CPU utilization."))
-        desc.isEditable = false
-        desc.textColor = .secondaryLabelColor
-        desc.preferredMaxLayoutWidth = 360
-        stack.addArrangedSubview(desc)
-
-        let restoreButton = NSButton(title: L("Restore Defaults"), target: self, action: #selector(restoreDefaults))
-        restoreButton.bezelStyle = .rounded
-        stack.addArrangedSubview(restoreButton)
+        addRestoreButton(action: #selector(restoreDefaults))
     }
 
-    private func makeRow(_ labelText: String) -> NSStackView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.spacing = 8
-        row.alignment = .centerY
-        let label = makeLabel(labelText)
-        row.addArrangedSubview(label)
-        return row
-    }
+    // MARK: - Settings
 
-    private func makeLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.isEditable = false
-        label.isBordered = false
-        label.backgroundColor = .clear
-        return label
-    }
-
-    private func loadSettings() {
+    override func loadSettings() {
         let s = Settings.shared
+
         showCheckbox.state = s.showCPU ? .on : .off
         displayModeSegment.selectedSegment = s.cpuDisplayMode.rawValue
         layoutSegment.selectedSegment = s.cpuLayoutStyle.rawValue
         colorStyleSegment.selectedSegment = s.coreColorStyle.rawValue
 
-        let rowIdx = max(0, min(s.coreGridRows - 1, 3))
-        gridRowsPopup.selectItem(at: rowIdx)
-        let pIdx = Settings.coreWidthOptions.firstIndex(of: s.cpuPCoreWidth) ?? 0
-        pWidthPopup.selectItem(at: pIdx)
-        let eIdx = Settings.coreWidthOptions.firstIndex(of: s.cpuECoreWidth) ?? 0
-        eWidthPopup.selectItem(at: eIdx)
+        gridRowsPopup.selectItem(at: max(0, min(s.coreGridRows - 1, 3)))
+        pWidthPopup.selectItem(at: Settings.coreWidthOptions.firstIndex(of: s.cpuPCoreWidth) ?? 0)
+        eWidthPopup.selectItem(at: Settings.coreWidthOptions.firstIndex(of: s.cpuECoreWidth) ?? 0)
 
-        let intervalIdx = Self.intervalOptions.firstIndex(where: { $0.value == s.cpuUpdateInterval }) ?? 5
+        let intervalIdx = Self.cpuIntervalOptions.firstIndex(where: { $0.value == s.cpuUpdateInterval }) ?? 5
         intervalPopup.selectItem(at: intervalIdx)
 
-        if let name = s.cpuFontName, let idx = availableFonts.firstIndex(of: name) {
-            fontPopup.selectItem(at: idx + 1)
-        } else {
-            fontPopup.selectItem(at: 0)
-        }
-
-        let sizeIdx = Settings.fontSizeOptions.firstIndex(of: Int(s.cpuFontSize)) ?? 2
-        sizePopup.selectItem(at: sizeIdx)
-
-        decimalsPopup.selectItem(at: Settings.decimalsOptions.firstIndex(of: s.cpuDecimals) ?? 0)
-        intDigitsPopup.selectItem(at: Settings.intDigitsOptions.firstIndex(of: s.cpuIntDigits) ?? 0)
-        if s.cpuUnitFontSize > 0, let ui = Settings.fontSizeOptions.firstIndex(of: Int(s.cpuUnitFontSize)) {
-            unitSizePopup.selectItem(at: ui + 1)
-        } else {
-            unitSizePopup.selectItem(at: 0)
-        }
+        selectFont(fontPopup, name: s.cpuFontName, availableFonts: availableFonts)
+        selectFontSize(sizePopup, size: s.cpuFontSize)
+        selectPrecision(
+            decimals: decimalsPopup, decimalsValue: s.cpuDecimals,
+            intDigits: intDigitsPopup, intDigitsValue: s.cpuIntDigits,
+            unitSize: unitSizePopup, unitSizeValue: s.cpuUnitFontSize
+        )
 
         updateEnabled()
     }
 
+    override func updatePreview() {
+        let s = Settings.shared
+        guard s.showCPU else {
+            setPreviewMessage(L("Not available"))
+            return
+        }
+
+        let image = ComponentPreview.image(for: "cpu")
+        if let image {
+            setPreviewImage(image)
+        } else {
+            setPreviewMessage(L("Not available"))
+        }
+    }
+
+    // MARK: - Dependent state
+
     private func updateEnabled() {
         let enabled = showCheckbox.state == .on
+        let isCoreGrid = displayModeSegment.selectedSegment == CPUDisplayMode.coreGrid.rawValue
+
         displayModeSegment.isEnabled = enabled
         intervalPopup.isEnabled = enabled
         fontPopup.isEnabled = enabled
@@ -259,86 +184,102 @@ final class CPUSettingsView: NSView {
         decimalsPopup.isEnabled = enabled
         intDigitsPopup.isEnabled = enabled
         unitSizePopup.isEnabled = enabled
-        let isCoreGrid = displayModeSegment.selectedSegment == CPUDisplayMode.coreGrid.rawValue
-        colorStyleSegment.isEnabled = enabled && isCoreGrid
-        colorStyleLabel.textColor = (enabled && isCoreGrid) ? .labelColor : .disabledControlTextColor
-        gridRowsPopup.isEnabled = enabled && isCoreGrid
-        gridRowsLabel.textColor = (enabled && isCoreGrid) ? .labelColor : .disabledControlTextColor
-        pWidthPopup.isEnabled = enabled && isCoreGrid
-        pWidthLabel.textColor = (enabled && isCoreGrid) ? .labelColor : .disabledControlTextColor
+
+        setRowEnabled(colorStyleRow, enabled && isCoreGrid)
+        setRowEnabled(gridRowsRow, enabled && isCoreGrid)
+        setRowEnabled(widthRow, enabled && isCoreGrid)
+
         // 小核心宽度仅在存在异构核心（P/E）时可用
         let hasE = CPUMonitor.hasHeterogeneousCores
         eWidthPopup.isEnabled = enabled && isCoreGrid && hasE
-        eWidthLabel.textColor = (enabled && isCoreGrid && hasE) ? .labelColor : .disabledControlTextColor
+
         // 布局仅在百分比模式下有意义（Core Grid 忽略方向）
-        layoutSegment.isEnabled = enabled && !isCoreGrid
-        layoutLabel.textColor = (enabled && !isCoreGrid) ? .labelColor : .disabledControlTextColor
+        setRowEnabled(layoutRow, enabled && !isCoreGrid)
     }
+
+    /// 整行启用/禁用：控件禁用 + 标签变灰
+    private func setRowEnabled(_ row: NSStackView, _ on: Bool) {
+        for sub in row.arrangedSubviews {
+            if let control = sub as? NSControl {
+                control.isEnabled = on
+            } else if let label = sub as? NSTextField {
+                label.textColor = on ? .labelColor : .disabledControlTextColor
+            }
+        }
+    }
+
+    // MARK: - Actions
 
     @objc private func showChanged() {
         Settings.shared.showCPU = showCheckbox.state == .on
         updateEnabled()
+        updatePreview()
     }
 
     @objc private func displayModeChanged() {
         Settings.shared.cpuDisplayMode = CPUDisplayMode(rawValue: displayModeSegment.selectedSegment) ?? .coreGrid
         updateEnabled()
+        updatePreview()
     }
 
     @objc private func colorStyleChanged() {
         Settings.shared.coreColorStyle = CoreColorStyle(rawValue: colorStyleSegment.selectedSegment) ?? .fill
+        updatePreview()
     }
 
     @objc private func layoutChanged() {
         Settings.shared.cpuLayoutStyle = LayoutStyle(rawValue: layoutSegment.selectedSegment) ?? .vertical
+        updatePreview()
     }
 
     @objc private func gridRowsChanged() {
         Settings.shared.coreGridRows = gridRowsPopup.indexOfSelectedItem + 1
+        updatePreview()
     }
+
     @objc private func pWidthChanged() {
         Settings.shared.cpuPCoreWidth = Settings.coreWidthOptions[pWidthPopup.indexOfSelectedItem]
+        updatePreview()
     }
+
     @objc private func eWidthChanged() {
         Settings.shared.cpuECoreWidth = Settings.coreWidthOptions[eWidthPopup.indexOfSelectedItem]
+        updatePreview()
     }
 
     @objc private func intervalChanged() {
-        let idx = intervalPopup.indexOfSelectedItem
-        Settings.shared.cpuUpdateInterval = Self.intervalOptions[idx].value
+        Settings.shared.cpuUpdateInterval = Self.cpuIntervalOptions[intervalPopup.indexOfSelectedItem].value
     }
 
     @objc private func fontChanged() {
         let idx = fontPopup.indexOfSelectedItem
-        if idx == 0 {
-            Settings.shared.cpuFontName = nil
-        } else {
-            Settings.shared.cpuFontName = availableFonts[idx - 1]
-        }
+        Settings.shared.cpuFontName = idx == 0 ? nil : availableFonts[idx - 1]
+        updatePreview()
     }
 
     @objc private func sizeChanged() {
         Settings.shared.cpuFontSize = CGFloat(Settings.fontSizeOptions[sizePopup.indexOfSelectedItem])
+        updatePreview()
     }
 
     @objc private func decimalsChanged() {
         Settings.shared.cpuDecimals = Settings.decimalsOptions[decimalsPopup.indexOfSelectedItem]
+        updatePreview()
     }
+
     @objc private func intDigitsChanged() {
         Settings.shared.cpuIntDigits = Settings.intDigitsOptions[intDigitsPopup.indexOfSelectedItem]
+        updatePreview()
     }
 
     @objc private func unitSizeChanged() {
         let idx = unitSizePopup.indexOfSelectedItem
         Settings.shared.cpuUnitFontSize = idx == 0 ? 0 : CGFloat(Settings.fontSizeOptions[idx - 1])
+        updatePreview()
     }
 
     @objc private func restoreDefaults() {
         Settings.shared.restoreCPUDefaults()
-        loadSettings()
-    }
-
-    @objc private func refreshFromSettings() {
-        loadSettings()
+        reloadFromSettings()
     }
 }
