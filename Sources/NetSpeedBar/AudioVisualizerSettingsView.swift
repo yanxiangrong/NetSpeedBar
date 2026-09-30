@@ -181,8 +181,9 @@ final class AudioVisualizerSettingsView: SettingsFormView {
         let s = Settings.shared
         let width = min(previewArea.bounds.width > 0 ? previewArea.bounds.width - 24 : 240,
                         CGFloat(s.audioVisualizerWidth))
+        let actualW = SpectrumView.actualWidth(for: max(40, width), style: s.audioVisualizerStyle, bandCount: s.audioVisualizerBands)
         previewSpectrumView.configure(
-            width: max(40, width),
+            width: actualW,
             height: 28,
             style: s.audioVisualizerStyle,
             colorMode: s.audioVisualizerColorMode,

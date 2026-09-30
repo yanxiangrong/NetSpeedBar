@@ -19,6 +19,27 @@ enum AudioColorMode: Int, CaseIterable {
 /// 状态栏音频频谱可视化视图：纯 Core Animation 驱动的高性能 30/60 FPS 渲染
 final class SpectrumView: NSView {
 
+    /// 频谱底部边距与基线（精确对齐周围两行组件数字基线及 CPU 核心栅格底边的 1.5 pt / 3 物理像素）
+    static let verticalPadding: CGFloat = 1.5
+
+    /// 计算消除左右侧内边距后的最佳组件宽度。
+    /// 第一根柱子从 x = 0 开始，最后一根柱子恰好结束于视图右边界（左右内边距均为 0）。
+    static func actualWidth(for requestedWidth: CGFloat, style: AudioVisualizerStyle, bandCount: Int) -> CGFloat {
+        switch style {
+        case .spectrum, .mirror, .minimal:
+            let effectiveBands = (style == .minimal) ? min(8, bandCount) : bandCount
+            guard effectiveBands > 0 else { return requestedWidth }
+            let spacing: CGFloat = (style == .minimal) ? 2.5 : 1.5
+            let totalSpacing = CGFloat(effectiveBands - 1) * spacing
+            // 柱宽按 0.5 pt（Retina 像素）对齐，确保边缘清晰且贴近期望宽度
+            let rawBarW = max(1.5, (requestedWidth - totalSpacing) / CGFloat(effectiveBands))
+            let barW = max(1.5, (rawBarW * 2).rounded() / 2.0)
+            return CGFloat(effectiveBands) * barW + totalSpacing
+        case .waveform:
+            return ceil(requestedWidth)
+        }
+    }
+
     private var barLayers: [CALayer] = []
     private var waveformLayer: CAShapeLayer?
     private var currentValues: [Float] = []
@@ -41,6 +62,10 @@ final class SpectrumView: NSView {
         return nil
     }
 
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: visualizerWidth, height: NSStatusBar.system.thickness)
+    }
+
     /// 配置布局参数并重构 CALayer 树
     func configure(
         width: CGFloat,
@@ -49,7 +74,8 @@ final class SpectrumView: NSView {
         colorMode: AudioColorMode,
         bandCount: Int
     ) {
-        self.visualizerWidth = width
+        let effectiveWidth = Self.actualWidth(for: width, style: style, bandCount: bandCount)
+        self.visualizerWidth = effectiveWidth
         self.style = style
         self.colorMode = colorMode
         self.bandCount = (style == .minimal) ? min(8, bandCount) : bandCount
@@ -58,7 +84,7 @@ final class SpectrumView: NSView {
         barLayers.removeAll()
         waveformLayer = nil
 
-        let totalWidth = width
+        let totalWidth = effectiveWidth
         let menuBarHeight = height
 
         switch style {
@@ -66,15 +92,16 @@ final class SpectrumView: NSView {
             let effectiveBands = (style == .minimal) ? min(8, bandCount) : bandCount
             let spacing: CGFloat = (style == .minimal) ? 2.5 : 1.5
             let totalSpacing = CGFloat(effectiveBands - 1) * spacing
-            let barW = max(1.5, floor((totalWidth - totalSpacing) / CGFloat(effectiveBands)))
-            let leftPad = max(0, (totalWidth - (CGFloat(effectiveBands) * barW + totalSpacing)) / 2.0)
+            let rawBarW = max(1.5, (totalWidth - totalSpacing) / CGFloat(effectiveBands))
+            let barW = max(1.5, (rawBarW * 2).rounded() / 2.0)
 
+            // 无左右内边距：第一根柱子从 x = 0 开始，最后一根柱子右边缘恰好贴合 totalWidth
             for i in 0..<effectiveBands {
                 let l = CALayer()
                 l.cornerRadius = (barW >= 3.0) ? 1.0 : 0.5
                 l.backgroundColor = resolveColor(bandIndex: i, totalBands: effectiveBands)
-                let x = leftPad + CGFloat(i) * (barW + spacing)
-                l.frame = CGRect(x: x, y: 3, width: barW, height: 1)
+                let x = CGFloat(i) * (barW + spacing)
+                l.frame = CGRect(x: x, y: Self.verticalPadding, width: barW, height: 1)
                 layer?.addSublayer(l)
                 barLayers.append(l)
             }
@@ -90,6 +117,8 @@ final class SpectrumView: NSView {
             layer?.addSublayer(shape)
             self.waveformLayer = shape
         }
+
+        invalidateIntrinsicContentSize()
 
         if !currentValues.isEmpty {
             update(values: currentValues, animated: false)
@@ -110,7 +139,7 @@ final class SpectrumView: NSView {
         }
 
         let menuBarHeight = bounds.height > 0 ? bounds.height : NSStatusBar.system.thickness
-        let verticalPadding: CGFloat = 4.0
+        let verticalPadding: CGFloat = Self.verticalPadding
         let maxHeight = max(4.0, menuBarHeight - verticalPadding * 2)
 
         switch style {

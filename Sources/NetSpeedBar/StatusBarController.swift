@@ -857,7 +857,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 item.button?.title = ""
             }
             if audioVisualizerVisible, let item = audioVisualizerStatusItem {
-                let w = settings.audioVisualizerWidth
+                let w = SpectrumView.actualWidth(for: settings.audioVisualizerWidth, style: settings.audioVisualizerStyle, bandCount: settings.audioVisualizerBands)
                 let placeholder = NSImage(size: NSSize(width: ceil(w), height: menuBarHeight), flipped: false) { _ in true }
                 placeholder.isTemplate = true
                 item.button?.image = placeholder
@@ -953,7 +953,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 segments.append(RenderSegment(id: id, image: img, width: img.size.width))
             case "audioVisualizer":
                 guard audioVisualizerVisible else { continue }
-                let width = settings.audioVisualizerWidth
+                let width = SpectrumView.actualWidth(for: settings.audioVisualizerWidth, style: settings.audioVisualizerStyle, bandCount: settings.audioVisualizerBands)
                 segments.append(RenderSegment(id: id, image: nil, width: ceil(width)))
                 hasAudioVisualizer = true
             default:
@@ -1763,7 +1763,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         let menuBarHeight = NSStatusBar.system.thickness
-        let width = settings.audioVisualizerWidth
+        let width = SpectrumView.actualWidth(for: settings.audioVisualizerWidth, style: settings.audioVisualizerStyle, bandCount: settings.audioVisualizerBands)
         let imageRect = button.cell?.imageRect(forBounds: button.bounds) ?? button.bounds
         let viewFrame = CGRect(x: imageRect.minX + xOffset, y: 0, width: ceil(width), height: menuBarHeight)
         if view.frame != viewFrame {
