@@ -158,6 +158,7 @@ final class GeneralSettingsView: NSView {
         "volume": "Volume",
         "proxy": "Proxy Speed",
         "ime": "Input Source",
+        "audioVisualizer": "Audio Visualizer",
     ]
 
     private func rebuildOrderUI() {

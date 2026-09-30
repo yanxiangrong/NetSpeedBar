@@ -13,6 +13,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var volumeStatusItem: NSStatusItem?
     private var proxyStatusItem: NSStatusItem?
     private var imeStatusItem: NSStatusItem?
+    private var audioVisualizerStatusItem: NSStatusItem?
 
     /// 每个组件独立菜单（分开模式）；合并模式用 combinedMenu
     private var networkMenu: NSMenu!
@@ -23,6 +24,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var volumeMenu: NSMenu!
     private var proxyMenu: NSMenu!
     private var imeMenu: NSMenu!
+    private var audioVisualizerMenu: NSMenu!
     private var combinedMenu: NSMenu!
 
     private var timer: Timer?
@@ -94,6 +96,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var latestIMESample: IMESample?
     private var imeObserver: NSObjectProtocol?
 
+    // Audio Visualizer
+    private var audioTapManager: AudioTapManager?
+    private let audioRingBuffer = AudioRingBuffer(capacity: 16384)
+    private let audioFFTAnalyzer = AudioFFTAnalyzer()
+    private var spectrumView: SpectrumView?
+    private var spectrumConfigured: Bool = false
+    private var visualizerTimer: Timer?
+    private var lastVisualizerValues: [Float] = []
+    private var lastAudioStyle: AudioVisualizerStyle?
+    private var lastAudioBands: Int?
+    private var lastAudioWidth: CGFloat?
+    private var lastAudioColorMode: AudioColorMode?
+    private var lastAudioVisualizerVisible: Bool?
+
     // 组件宽度记忆：防止数字宽度变化导致菜单栏抽动，锁定为历史最大宽度
     private var lockedWidths: [String: CGFloat] = [:]
 
@@ -110,6 +126,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         setupVolumeListenersIfNeeded()
         setupWiFiMonitorIfNeeded()
         setupIMEMonitorIfNeeded()
+        setupAudioVisualizerIfNeeded()
         rebuildStatusItems()
         applySettings()
         startTimer()
@@ -125,6 +142,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     deinit {
         timer?.invalidate()
         blinkTimer?.invalidate()
+        stopVisualizerTimer()
+        audioTapManager?.stop()
+        detachSpectrumView()
         proxyMonitor?.stop()
         VolumeMonitor.removeListeners(volumeListeners)
         wifiEventMonitor?.stop()
@@ -163,9 +183,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         Settings.shared.showIME
     }
 
+    private var audioVisualizerVisible: Bool {
+        Settings.shared.showAudioVisualizer && AudioTapManager.isSupported
+    }
+
     private func removeAllStatusItems() {
         for item in [mainStatusItem, networkStatusItem, cpuStatusItem, powerStatusItem,
-                     clockStatusItem, wifiStatusItem, volumeStatusItem, proxyStatusItem, imeStatusItem] {
+                     clockStatusItem, wifiStatusItem, volumeStatusItem, proxyStatusItem, imeStatusItem, audioVisualizerStatusItem] {
             if let item = item { NSStatusBar.system.removeStatusItem(item) }
         }
         mainStatusItem = nil
@@ -177,6 +201,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         volumeStatusItem = nil
         proxyStatusItem = nil
         imeStatusItem = nil
+        audioVisualizerStatusItem = nil
     }
 
     private func rebuildStatusItems() {
@@ -233,6 +258,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                         imeStatusItem?.autosaveName = "NetSpeedBar.ime"
                         imeStatusItem?.menu = imeMenu
                     }
+                case "audioVisualizer":
+                    if audioVisualizerVisible {
+                        audioVisualizerStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                        audioVisualizerStatusItem?.autosaveName = "NetSpeedBar.audioVisualizer"
+                        audioVisualizerStatusItem?.menu = audioVisualizerMenu
+                    }
                 default: break
                 }
             }
@@ -254,6 +285,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         volumeMenu = NSMenu(); volumeMenu.delegate = self
         proxyMenu = NSMenu(); proxyMenu.delegate = self
         imeMenu = NSMenu(); imeMenu.delegate = self
+        audioVisualizerMenu = NSMenu(); audioVisualizerMenu.delegate = self
         combinedMenu = NSMenu(); combinedMenu.delegate = self
     }
 
@@ -792,6 +824,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 item.button?.image = img
                 item.button?.title = ""
             }
+            if audioVisualizerVisible, let item = audioVisualizerStatusItem {
+                let w = settings.audioVisualizerWidth
+                let placeholder = NSImage(size: NSSize(width: ceil(w), height: menuBarHeight), flipped: false) { _ in true }
+                placeholder.isTemplate = true
+                item.button?.image = placeholder
+                item.button?.title = ""
+                updateSpectrumView(animated: false, xOffset: 0)
+            } else if settings.separateComponents {
+                detachSpectrumView()
+            }
         } else {
             renderCombined(symbols: symbols, font: font, attrs: attrs, menuBarHeight: menuBarHeight, lineHeight: lineHeight, showCPU: showCPU, isCoreGrid: isCoreGrid)
         }
@@ -832,6 +874,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         var segments: [RenderSegment] = []
         var hasCoreGrid = false
+        var hasAudioVisualizer = false
         var allTemplate = true
 
         for id in settings.componentOrder {
@@ -875,6 +918,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 guard imeVisible else { continue }
                 let img = lockedImage(id: "ime", image: renderIMEImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight, align: .center)
                 segments.append(RenderSegment(id: id, image: img, width: img.size.width))
+            case "audioVisualizer":
+                guard audioVisualizerVisible else { continue }
+                let width = settings.audioVisualizerWidth
+                segments.append(RenderSegment(id: id, image: nil, width: ceil(width)))
+                hasAudioVisualizer = true
             default:
                 break
             }
@@ -882,6 +930,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         if !hasCoreGrid {
             detachCoreGridView()
+        }
+        if !hasAudioVisualizer {
+            detachSpectrumView()
         }
 
         guard !segments.isEmpty else { return }
@@ -910,8 +961,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         mainStatusItem?.button?.image = combined
         mainStatusItem?.button?.title = ""
 
-        if hasCoreGrid, let idx = segments.firstIndex(where: { $0.image == nil }) {
+        if hasCoreGrid, let idx = segments.firstIndex(where: { $0.id == "cpu" && $0.image == nil }) {
             updateCoreGridView(animated: true, xOffset: offsets[idx])
+        }
+        if hasAudioVisualizer, let idx = segments.firstIndex(where: { $0.id == "audioVisualizer" }) {
+            updateSpectrumView(animated: false, xOffset: offsets[idx])
         }
     }
 
@@ -2145,6 +2199,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         setupWiFiMonitorIfNeeded()
         // 输入法监听随设置启停
         setupIMEMonitorIfNeeded()
+        // 音频频谱随设置启停
+        setupAudioVisualizerIfNeeded()
 
         let needsRebuild = lastSeparate != settings.separateComponents
             || lastComponentOrder != settings.componentOrder
@@ -2155,6 +2211,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             || lastShowVolume != volumeVisible
             || lastProxyVisible != proxyVisible
             || lastShowIME != imeVisible
+            || lastAudioVisualizerVisible != audioVisualizerVisible
         lastSeparate = settings.separateComponents
         lastComponentOrder = settings.componentOrder
         lastShowCPU = settings.showCPU
@@ -2164,11 +2221,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         lastShowVolume = volumeVisible
         lastProxyVisible = proxyVisible
         lastShowIME = imeVisible
+        lastAudioVisualizerVisible = audioVisualizerVisible
 
         if needsRebuild {
+            detachSpectrumView()
             detachCoreGridView()
             rebuildStatusItems()
             coreGridConfigured = false
+            spectrumConfigured = false
         }
 
         // 重算基础采样周期：闪烁开启时细粒度，关闭时与组件刷新同步。
@@ -2292,6 +2352,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else if menu === imeMenu {
             buildIMESection(menu, showHeader: false)
             appendFooter(menu)
+        } else if menu === audioVisualizerMenu {
+            buildAudioVisualizerSection(menu, showHeader: false)
+            appendFooter(menu)
         }
     }
 
@@ -2328,6 +2391,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             case "ime":
                 guard imeVisible else { continue }
                 addSubmenu(to: menu, title: L("Input Source"), symbol: "keyboard") { self.buildIMESection($0, showHeader: false) }
+            case "audioVisualizer":
+                guard audioVisualizerVisible else { continue }
+                addSubmenu(to: menu, title: L("Audio Visualizer"), symbol: "waveform") { self.buildAudioVisualizerSection($0, showHeader: false) }
             default: break
             }
         }
@@ -2757,6 +2823,209 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func openBatterySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Audio Visualizer View Management
+
+    private func updateSpectrumView(animated: Bool, xOffset: CGFloat = 0) {
+        let settings = Settings.shared
+        guard audioVisualizerVisible else {
+            detachSpectrumView()
+            return
+        }
+
+        let targetButton: NSButton?
+        if settings.separateComponents {
+            targetButton = audioVisualizerStatusItem?.button
+        } else {
+            targetButton = mainStatusItem?.button
+        }
+        guard let button = targetButton else { return }
+
+        if spectrumView == nil {
+            let v = SpectrumView(frame: .zero)
+            spectrumView = v
+            spectrumConfigured = false
+        }
+        let view = spectrumView!
+
+        if view.superview !== button {
+            view.removeFromSuperview()
+            button.addSubview(view)
+            spectrumConfigured = false
+        }
+
+        let menuBarHeight = NSStatusBar.system.thickness
+        let width = settings.audioVisualizerWidth
+        let imageRect = button.cell?.imageRect(forBounds: button.bounds) ?? button.bounds
+        let viewFrame = CGRect(x: imageRect.minX + xOffset, y: 0, width: ceil(width), height: menuBarHeight)
+        if view.frame != viewFrame {
+            view.frame = viewFrame
+            spectrumConfigured = false
+        }
+
+        let needsReconfig = !spectrumConfigured
+            || lastAudioStyle != settings.audioVisualizerStyle
+            || lastAudioColorMode != settings.audioVisualizerColorMode
+            || lastAudioBands != settings.audioVisualizerBands
+            || lastAudioWidth != width
+
+        if needsReconfig {
+            view.configure(
+                width: width,
+                height: menuBarHeight,
+                style: settings.audioVisualizerStyle,
+                colorMode: settings.audioVisualizerColorMode,
+                bandCount: settings.audioVisualizerBands
+            )
+            lastAudioStyle = settings.audioVisualizerStyle
+            lastAudioColorMode = settings.audioVisualizerColorMode
+            lastAudioBands = settings.audioVisualizerBands
+            lastAudioWidth = width
+            spectrumConfigured = true
+        }
+
+        if !lastVisualizerValues.isEmpty {
+            view.update(values: lastVisualizerValues, animated: animated)
+        }
+    }
+
+    private func detachSpectrumView() {
+        spectrumView?.removeFromSuperview()
+        spectrumConfigured = false
+    }
+
+    private func setupAudioVisualizerIfNeeded() {
+        guard audioVisualizerVisible else {
+            stopVisualizerTimer()
+            audioTapManager?.stop()
+            detachSpectrumView()
+            return
+        }
+
+        if audioTapManager == nil {
+            audioTapManager = AudioTapManager(ringBuffer: audioRingBuffer)
+        }
+
+        if let manager = audioTapManager, !manager.isRunning {
+            let ok = manager.start()
+            if ok {
+                audioFFTAnalyzer.setSampleRate(manager.sampleRate)
+            }
+        }
+
+        startVisualizerTimer()
+    }
+
+    private func startVisualizerTimer() {
+        visualizerTimer?.invalidate()
+        let settings = Settings.shared
+        let fps = Double(settings.audioVisualizerFPS)
+        let interval = max(0.016, 1.0 / max(10.0, fps))
+
+        visualizerTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.tickAudioVisualizer()
+        }
+        if let t = visualizerTimer {
+            RunLoop.main.add(t, forMode: .common)
+        }
+    }
+
+    private func stopVisualizerTimer() {
+        visualizerTimer?.invalidate()
+        visualizerTimer = nil
+    }
+
+    private func tickAudioVisualizer() {
+        guard audioVisualizerVisible else { return }
+        let settings = Settings.shared
+
+        let values = audioFFTAnalyzer.process(
+            ringBuffer: audioRingBuffer,
+            bandCount: settings.audioVisualizerBands,
+            sensitivity: settings.audioVisualizerSensitivity,
+            autoGain: settings.audioVisualizerAutoGain
+        )
+        lastVisualizerValues = values
+        spectrumView?.update(values: values, animated: false)
+    }
+
+    // MARK: - Audio Visualizer Menu
+
+    private func buildAudioVisualizerSection(_ menu: NSMenu, showHeader: Bool) {
+        if showHeader {
+            menu.addItem(disabledItem(L("Audio Visualizer"), font: menuHeaderFont))
+            menu.addItem(.separator())
+        }
+
+        if let snap = VolumeMonitor.snapshot() {
+            menu.addItem(disabledItem("\(L("Output:"))  \(snap.deviceName)"))
+        }
+        let statusText = (audioTapManager?.isRunning ?? false) ? L("Audio Capture Active") : L("Audio Capture Inactive")
+        menu.addItem(disabledItem("Status:  \(statusText)"))
+        menu.addItem(.separator())
+
+        // 样式快捷选择
+        let styleMenu = NSMenu()
+        for st in AudioVisualizerStyle.allCases {
+            let title: String
+            switch st {
+            case .spectrum: title = L("Spectrum (Bars)")
+            case .mirror: title = L("Mirror Spectrum")
+            case .waveform: title = L("Waveform")
+            case .minimal: title = L("Minimal")
+            }
+            let item = actionItem(title, #selector(selectAudioVisualizerStyle(_:)), state: Settings.shared.audioVisualizerStyle == st ? .on : .off)
+            item.representedObject = st.rawValue
+            styleMenu.addItem(item)
+        }
+        let styleItem = NSMenuItem(title: L("Visualizer Style:"), action: nil, keyEquivalent: "")
+        styleItem.submenu = styleMenu
+        menu.addItem(styleItem)
+
+        // 频段快捷选择
+        let bandsMenu = NSMenu()
+        for b in [16, 24, 32] {
+            let label = "\(b) " + L("Bands:").replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "：", with: "")
+            let item = actionItem(label, #selector(selectAudioVisualizerBands(_:)), state: Settings.shared.audioVisualizerBands == b ? .on : .off)
+            item.representedObject = b
+            bandsMenu.addItem(item)
+        }
+        let bandsItem = NSMenuItem(title: L("Bands:"), action: nil, keyEquivalent: "")
+        bandsItem.submenu = bandsMenu
+        menu.addItem(bandsItem)
+
+        // 灵敏度快捷选择
+        let sensMenu = NSMenu()
+        for s in [0.8, 1.0, 1.2, 1.5, 2.0] {
+            let item = actionItem(String(format: "%.1fx", s), #selector(selectAudioVisualizerSensitivity(_:)), state: abs(Settings.shared.audioVisualizerSensitivity - s) < 0.05 ? .on : .off)
+            item.representedObject = s
+            sensMenu.addItem(item)
+        }
+        let sensItem = NSMenuItem(title: L("Sensitivity:"), action: nil, keyEquivalent: "")
+        sensItem.submenu = sensMenu
+        menu.addItem(sensItem)
+
+        menu.addItem(.separator())
+        menu.addItem(actionItem(L("Open Sound Settings…"), #selector(openSoundSettings)))
+    }
+
+    @objc private func selectAudioVisualizerStyle(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? Int, let st = AudioVisualizerStyle(rawValue: raw) {
+            Settings.shared.audioVisualizerStyle = st
+        }
+    }
+
+    @objc private func selectAudioVisualizerBands(_ sender: NSMenuItem) {
+        if let b = sender.representedObject as? Int {
+            Settings.shared.audioVisualizerBands = b
+        }
+    }
+
+    @objc private func selectAudioVisualizerSensitivity(_ sender: NSMenuItem) {
+        if let s = sender.representedObject as? Double {
+            Settings.shared.audioVisualizerSensitivity = s
         }
     }
 }

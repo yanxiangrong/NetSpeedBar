@@ -133,7 +133,7 @@ final class Settings {
 
     func registerDefaults() {
         defaults.register(defaults: [
-            "componentOrder": ["network", "cpu", "power", "clock", "wifi", "volume", "proxy"],
+            "componentOrder": ["network", "cpu", "power", "clock", "wifi", "volume", "proxy", "ime", "audioVisualizer"],
             "separateComponents": false,
             "appLanguage": AppLanguage.system.rawValue,
             "symbolStyle": SymbolStyle.arrow.rawValue,
@@ -231,6 +231,15 @@ final class Settings {
             "imeLayoutStyle": LayoutStyle.horizontal.rawValue,
             "imeFontSize": 9.0,
             "imeIconStyle": IMEIconStyle.custom.rawValue,
+            // Audio Visualizer (音频频谱)
+            "showAudioVisualizer": false,
+            "audioVisualizerStyle": AudioVisualizerStyle.spectrum.rawValue,
+            "audioVisualizerColorMode": AudioColorMode.system.rawValue,
+            "audioVisualizerBands": 24,
+            "audioVisualizerWidth": 80.0,
+            "audioVisualizerSensitivity": 1.2,
+            "audioVisualizerAutoGain": true,
+            "audioVisualizerFPS": 30,
         ])
     }
 
@@ -777,6 +786,60 @@ final class Settings {
         set { defaults.set(newValue.rawValue, forKey: "imeIconStyle"); postChange() }
     }
 
+    // MARK: - Audio Visualizer Settings
+
+    var showAudioVisualizer: Bool {
+        get { defaults.bool(forKey: "showAudioVisualizer") }
+        set { defaults.set(newValue, forKey: "showAudioVisualizer"); postChange() }
+    }
+
+    var audioVisualizerStyle: AudioVisualizerStyle {
+        get { AudioVisualizerStyle(rawValue: defaults.integer(forKey: "audioVisualizerStyle")) ?? .spectrum }
+        set { defaults.set(newValue.rawValue, forKey: "audioVisualizerStyle"); postChange() }
+    }
+
+    var audioVisualizerColorMode: AudioColorMode {
+        get { AudioColorMode(rawValue: defaults.integer(forKey: "audioVisualizerColorMode")) ?? .system }
+        set { defaults.set(newValue.rawValue, forKey: "audioVisualizerColorMode"); postChange() }
+    }
+
+    var audioVisualizerBands: Int {
+        get {
+            let b = defaults.integer(forKey: "audioVisualizerBands")
+            return b > 0 ? b : 24
+        }
+        set { defaults.set(newValue, forKey: "audioVisualizerBands"); postChange() }
+    }
+
+    var audioVisualizerWidth: CGFloat {
+        get {
+            let w = defaults.double(forKey: "audioVisualizerWidth")
+            return w > 0 ? CGFloat(w) : 80.0
+        }
+        set { defaults.set(Double(newValue), forKey: "audioVisualizerWidth"); postChange() }
+    }
+
+    var audioVisualizerSensitivity: Double {
+        get {
+            let s = defaults.double(forKey: "audioVisualizerSensitivity")
+            return s > 0 ? s : 1.2
+        }
+        set { defaults.set(newValue, forKey: "audioVisualizerSensitivity"); postChange() }
+    }
+
+    var audioVisualizerAutoGain: Bool {
+        get { defaults.bool(forKey: "audioVisualizerAutoGain") }
+        set { defaults.set(newValue, forKey: "audioVisualizerAutoGain"); postChange() }
+    }
+
+    var audioVisualizerFPS: Int {
+        get {
+            let fps = defaults.integer(forKey: "audioVisualizerFPS")
+            return fps > 0 ? fps : 30
+        }
+        set { defaults.set(newValue, forKey: "audioVisualizerFPS"); postChange() }
+    }
+
     // MARK: - Derived
 
     var resolvedFont: NSFont {
@@ -939,6 +1002,13 @@ final class Settings {
         postChange()
     }
 
+    func restoreAudioVisualizerDefaults() {
+        for key in ["showAudioVisualizer", "audioVisualizerStyle", "audioVisualizerColorMode", "audioVisualizerBands", "audioVisualizerWidth", "audioVisualizerSensitivity", "audioVisualizerAutoGain", "audioVisualizerFPS"] {
+            defaults.removeObject(forKey: key)
+        }
+        postChange()
+    }
+
     // MARK: - Private
 
     private func postChange() {
@@ -969,7 +1039,7 @@ final class Settings {
         // 已有用户的 componentOrder 可能缺少后加入的组件，按顺序补齐到末尾
         if var order = defaults.stringArray(forKey: "componentOrder") {
             var changed = false
-            for id in ["power", "clock", "wifi", "volume", "proxy", "ime"] where !order.contains(id) {
+            for id in ["power", "clock", "wifi", "volume", "proxy", "ime", "audioVisualizer"] where !order.contains(id) {
                 order.append(id)
                 changed = true
             }

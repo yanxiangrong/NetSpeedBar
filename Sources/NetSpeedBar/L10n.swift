@@ -37,6 +37,8 @@ enum L10n {
         "Volume": "音量",
         "Proxy": "代理",
         "Input Source": "输入法",
+        "Audio Visualizer": "音频频谱",
+        "Spectrum": "频谱",
         "Language": "语言",
         "NetSpeedBar Settings": "NetSpeedBar 设置",
 
@@ -221,6 +223,31 @@ enum L10n {
         "Show Keyboard Viewer": "显示虚拟键盘",
         "Open Keyboard Settings…": "打开键盘设置…",
         "Current:": "当前：",
+
+        // Audio Visualizer
+        "Show Audio Visualizer in Menu Bar": "在菜单栏显示音频频谱",
+        "Visualizer Style:": "频谱样式：",
+        "Bands:": "频段数：",
+        "Width (px):": "宽度 (像素)：",
+        "Sensitivity:": "灵敏度：",
+        "Color Mode:": "色彩模式：",
+        "Color:": "色彩：",
+        "Refresh Rate:": "刷新帧率：",
+        "Spectrum (Bars)": "柱状频谱",
+        "Mirror Spectrum": "对称镜像",
+        "Waveform": "波形线条",
+        "Minimal": "极简柱状",
+        "System Monochrome": "系统单色",
+        "Frequency Gradient": "频段渐变",
+        "Accent Color": "强调色",
+        "Auto Gain Control": "自动增益控制 (AGC)",
+        "Captures system audio using Core Audio Process Tap (macOS 14.2+). Zero virtual drivers required.": "使用 Core Audio Process Tap (macOS 14.2+) 捕获系统播放声音，无需安装任何虚拟声卡驱动。",
+        "Requires macOS 14.2 or newer for Core Audio Tap.": "系统音频捕获功能需要 macOS 14.2 或更高版本系统支持。",
+        "Audio Capture Active": "音频捕获运行中",
+        "Audio Capture Inactive": "音频捕获已停止",
+        "Audio Visualizer Settings": "音频频谱设置",
+        "30 FPS": "30 FPS",
+        "60 FPS": "60 FPS",
     ]
 }
 
