@@ -13,6 +13,47 @@ enum LayoutStyle: Int, CaseIterable {
     case horizontal = 1
 }
 
+/// 正在播放组件：歌名/进度条区域的对齐方式
+enum NowPlayingTextAlign: Int, CaseIterable {
+    case left = 0        // 靠左
+    case center = 1      // 居中
+    case right = 2       // 靠右
+    case justified = 3   // 两端对齐（拉伸字间距填满区域）
+}
+
+/// 进度条两侧的时间显示：播放时间 / 总时长 / 剩余时间 / 不显示
+enum NowPlayingTimeMode: Int, CaseIterable {
+    case elapsed = 0   // 播放时间
+    case duration = 1  // 总时长
+    case remaining = 2 // 剩余时间
+    case hidden = 3    // 不显示
+}
+
+/// 进度条颜色
+enum NowPlayingProgressColor: Int, CaseIterable {
+    case accent = 0   // 主题强调色
+    case custom = 1   // 自定义颜色
+    case white = 2    // 纯白
+}
+
+/// 两栏布局中进度条所在行：下栏（歌名在上） / 上栏（歌名在下）
+enum NowPlayingProgressPos: Int, CaseIterable {
+    case bottom = 0
+    case top = 1
+}
+
+/// 进度条布局：时间在进度条两侧（标准 2px） / 时间在进度条上方（细 1px）
+enum NowPlayingProgressLayout: Int, CaseIterable {
+    case beside = 0   // 老布局：时间在进度条两侧
+    case above = 1    // 新布局：时间在进度条上方，进度条细
+}
+
+/// 超长歌名处理：省略号 / 滚动
+enum NowPlayingOverflow: Int, CaseIterable {
+    case ellipsis = 0
+    case scroll = 1
+}
+
 enum CPUDisplayMode: Int, CaseIterable {
     case coreGrid = 0
     case percentage = 1
@@ -133,7 +174,7 @@ final class Settings {
 
     func registerDefaults() {
         defaults.register(defaults: [
-            "componentOrder": ["network", "cpu", "power", "clock", "wifi", "volume", "proxy", "ime", "audioVisualizer"],
+            "componentOrder": ["network", "cpu", "power", "clock", "wifi", "volume", "proxy", "ime", "audioVisualizer", "nowPlaying"],
             "separateComponents": false,
             "appLanguage": AppLanguage.system.rawValue,
             "symbolStyle": SymbolStyle.arrow.rawValue,
@@ -241,6 +282,22 @@ final class Settings {
             "audioVisualizerSensitivity": 1.2,
             "audioVisualizerAutoGain": true,
             "audioVisualizerFPS": 30,
+            // Now Playing (正在播放)
+            "showNowPlaying": false,
+            "nowPlayingHideWhenIdle": true,
+            "nowPlayingFontName": "",
+            "nowPlayingFontSize": 9.0,
+            "nowPlayingShowArtwork": true,
+            "nowPlayingShowProgress": true,
+            "nowPlayingTextWidth": 84.0,
+            "nowPlayingTextAlign": NowPlayingTextAlign.left.rawValue,
+            "nowPlayingLeftTime": NowPlayingTimeMode.hidden.rawValue,
+            "nowPlayingRightTime": NowPlayingTimeMode.hidden.rawValue,
+            "nowPlayingProgressPos": NowPlayingProgressPos.bottom.rawValue,
+            "nowPlayingProgressLayout": NowPlayingProgressLayout.beside.rawValue,
+            "nowPlayingProgressColor": NowPlayingProgressColor.accent.rawValue,
+            "nowPlayingProgressCustomColor": "#FF9F0A",
+            "nowPlayingOverflow": NowPlayingOverflow.ellipsis.rawValue,
         ])
     }
 
@@ -848,6 +905,84 @@ final class Settings {
         set { defaults.set(newValue, forKey: "audioVisualizerFPS"); postChange() }
     }
 
+    // MARK: - Now Playing Settings
+
+    var showNowPlaying: Bool {
+        get { defaults.bool(forKey: "showNowPlaying") }
+        set { defaults.set(newValue, forKey: "showNowPlaying"); postChange() }
+    }
+    /// 没有播放内容时隐藏组件（否则显示占位 ♪）
+    var nowPlayingHideWhenIdle: Bool {
+        get { defaults.bool(forKey: "nowPlayingHideWhenIdle") }
+        set { defaults.set(newValue, forKey: "nowPlayingHideWhenIdle"); postChange() }
+    }
+    var nowPlayingFontName: String? {
+        get { defaults.string(forKey: "nowPlayingFontName") }
+        set { defaults.set(newValue, forKey: "nowPlayingFontName"); postChange() }
+    }
+    var nowPlayingFontSize: CGFloat {
+        get { CGFloat(defaults.double(forKey: "nowPlayingFontSize")) }
+        set { defaults.set(Double(newValue), forKey: "nowPlayingFontSize"); postChange() }
+    }
+    /// 在菜单栏显示封面缩略图
+    var nowPlayingShowArtwork: Bool {
+        get { defaults.bool(forKey: "nowPlayingShowArtwork") }
+        set { defaults.set(newValue, forKey: "nowPlayingShowArtwork"); postChange() }
+    }
+    /// 在菜单栏显示播放进度条
+    var nowPlayingShowProgress: Bool {
+        get { defaults.bool(forKey: "nowPlayingShowProgress") }
+        set { defaults.set(newValue, forKey: "nowPlayingShowProgress"); postChange() }
+    }
+    /// 歌名/进度条区域固定宽度（像素）。固定后组件总宽不再随歌名长短跳动。
+    var nowPlayingTextWidth: CGFloat {
+        get {
+            let v = defaults.double(forKey: "nowPlayingTextWidth")
+            return v >= 30 && v <= 400 ? CGFloat(v) : 84
+        }
+        set { defaults.set(Double(newValue), forKey: "nowPlayingTextWidth"); postChange() }
+    }
+    /// 歌名/进度条区域内文字的对齐方式
+    var nowPlayingTextAlign: NowPlayingTextAlign {
+        get { NowPlayingTextAlign(rawValue: defaults.integer(forKey: "nowPlayingTextAlign")) ?? .left }
+        set { defaults.set(newValue.rawValue, forKey: "nowPlayingTextAlign"); postChange() }
+    }
+    /// 进度条左侧时间：播放时间 / 总时长 / 剩余时间 / 不显示
+    var nowPlayingLeftTime: NowPlayingTimeMode {
+        get { NowPlayingTimeMode(rawValue: defaults.integer(forKey: "nowPlayingLeftTime")) ?? .hidden }
+        set { defaults.set(newValue.rawValue, forKey: "nowPlayingLeftTime"); postChange() }
+    }
+    /// 进度条右侧时间：播放时间 / 总时长 / 剩余时间 / 不显示
+    var nowPlayingRightTime: NowPlayingTimeMode {
+        get { NowPlayingTimeMode(rawValue: defaults.integer(forKey: "nowPlayingRightTime")) ?? .hidden }
+        set { defaults.set(newValue.rawValue, forKey: "nowPlayingRightTime"); postChange() }
+    }
+    /// 两栏中进度条所在行：底部（歌名在上） / 顶部（歌名在下）
+    var nowPlayingProgressPos: NowPlayingProgressPos {
+        get { NowPlayingProgressPos(rawValue: defaults.integer(forKey: "nowPlayingProgressPos")) ?? .bottom }
+        set { defaults.set(newValue.rawValue, forKey: "nowPlayingProgressPos"); postChange() }
+    }
+    /// 进度条布局：时间在两侧（标准 2px） / 时间在上方（细 1px）
+    var nowPlayingProgressLayout: NowPlayingProgressLayout {
+        get { NowPlayingProgressLayout(rawValue: defaults.integer(forKey: "nowPlayingProgressLayout")) ?? .beside }
+        set { defaults.set(newValue.rawValue, forKey: "nowPlayingProgressLayout"); postChange() }
+    }
+    /// 进度条颜色：主题色 / 自定义 / 纯白
+    var nowPlayingProgressColor: NowPlayingProgressColor {
+        get { NowPlayingProgressColor(rawValue: defaults.integer(forKey: "nowPlayingProgressColor")) ?? .accent }
+        set { defaults.set(newValue.rawValue, forKey: "nowPlayingProgressColor"); postChange() }
+    }
+    /// 进度条自定义颜色（"#RRGGBB"）
+    var nowPlayingProgressCustomColor: String {
+        get { defaults.string(forKey: "nowPlayingProgressCustomColor") ?? "#FF9F0A" }
+        set { defaults.set(newValue, forKey: "nowPlayingProgressCustomColor"); postChange() }
+    }
+    /// 超长歌名处理：省略号 / 滚动
+    var nowPlayingOverflow: NowPlayingOverflow {
+        get { NowPlayingOverflow(rawValue: defaults.integer(forKey: "nowPlayingOverflow")) ?? .ellipsis }
+        set { defaults.set(newValue.rawValue, forKey: "nowPlayingOverflow"); postChange() }
+    }
+
     // MARK: - Derived
 
     var resolvedFont: NSFont {
@@ -912,6 +1047,15 @@ final class Settings {
             return font
         }
         return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    var resolvedNowPlayingFont: NSFont {
+        let size = max(6, min(nowPlayingFontSize, 24))
+        if let name = nowPlayingFontName, let font = NSFont(name: name, size: size) {
+            return font
+        }
+        // 歌名/歌词用非等宽系统字体；进度时间标签才用等宽数字字体
+        return .systemFont(ofSize: size, weight: .regular)
     }
 
     /// 根据组件字体名与单位字号解析单位字体。unitSize<=0 表示跟随数字字号。
@@ -1017,6 +1161,13 @@ final class Settings {
         postChange()
     }
 
+    func restoreNowPlayingDefaults() {
+        for key in ["showNowPlaying", "nowPlayingHideWhenIdle", "nowPlayingFontName", "nowPlayingFontSize", "nowPlayingShowArtwork", "nowPlayingShowProgress", "nowPlayingTextWidth", "nowPlayingTextAlign", "nowPlayingLeftTime", "nowPlayingRightTime", "nowPlayingProgressPos", "nowPlayingProgressLayout", "nowPlayingProgressColor", "nowPlayingProgressCustomColor", "nowPlayingOverflow"] {
+            defaults.removeObject(forKey: key)
+        }
+        postChange()
+    }
+
     // MARK: - Private
 
     private func postChange() {
@@ -1047,7 +1198,7 @@ final class Settings {
         // 已有用户的 componentOrder 可能缺少后加入的组件，按顺序补齐到末尾
         if var order = defaults.stringArray(forKey: "componentOrder") {
             var changed = false
-            for id in ["power", "clock", "wifi", "volume", "proxy", "ime", "audioVisualizer"] where !order.contains(id) {
+            for id in ["power", "clock", "wifi", "volume", "proxy", "ime", "audioVisualizer", "nowPlaying"] where !order.contains(id) {
                 order.append(id)
                 changed = true
             }
@@ -1055,6 +1206,29 @@ final class Settings {
                 defaults.set(order, forKey: "componentOrder")
             }
         }
+    }
+}
+
+extension NSColor {
+    /// 解析 "#RRGGBB"（也接受 "#RGB"、无 # 前缀）；失败返回 nil
+    convenience init?(hex: String) {
+        var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("#") { s.removeFirst() }
+        if s.count == 3 { s = s.map { "\($0)\($0)" }.joined() }
+        guard s.count == 6, let v = UInt32(s, radix: 16) else { return nil }
+        self.init(srgbRed: CGFloat((v >> 16) & 0xFF) / 255,
+                  green: CGFloat((v >> 8) & 0xFF) / 255,
+                  blue: CGFloat(v & 0xFF) / 255,
+                  alpha: 1)
+    }
+
+    /// 输出 "#RRGGBB"
+    var hexString: String {
+        guard let rgb = usingColorSpace(.sRGB) else { return "#FFFFFF" }
+        let r = Int((rgb.redComponent * 255).rounded())
+        let g = Int((rgb.greenComponent * 255).rounded())
+        let b = Int((rgb.blueComponent * 255).rounded())
+        return String(format: "#%02X%02X%02X", r, g, b)
     }
 }
 

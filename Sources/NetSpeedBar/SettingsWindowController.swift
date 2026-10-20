@@ -17,6 +17,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var proxyView: ProxySettingsView!
     private var imeView: IMESettingsView!
     private var audioVisualizerView: AudioVisualizerSettingsView!
+    private var nowPlayingView: NowPlayingSettingsView!
     private var currentTab = "general"
 
     static func show() {
@@ -53,9 +54,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         wifiView = WiFiSettingsView()
         volumeView = VolumeSettingsView()
         proxyView = ProxySettingsView()
-        imeView = IMESettingsView()
+imeView = IMESettingsView()
         audioVisualizerView = AudioVisualizerSettingsView()
-
+        nowPlayingView = NowPlayingSettingsView()
         setupToolbar()
         showTab("general", animate: false)
 
@@ -84,6 +85,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         proxyView = ProxySettingsView()
         imeView = IMESettingsView()
         audioVisualizerView = AudioVisualizerSettingsView()
+        nowPlayingView = NowPlayingSettingsView()
         showTab(currentTab, animate: false)
     }
 
@@ -110,6 +112,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         case "proxy": newView = proxyView
         case "ime": newView = imeView
         case "audioVisualizer": newView = audioVisualizerView
+        case "nowPlaying": newView = nowPlayingView
         default: newView = generalView
         }
 
@@ -157,20 +160,21 @@ extension SettingsWindowController: NSToolbarDelegate {
         case "proxy": return L("Proxy")
         case "ime": return L("Input Source")
         case "audioVisualizer": return L("Audio Visualizer")
+        case "nowPlaying": return L("Now Playing")
         default: return id
         }
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("general"), .init("network"), .init("cpu"), .init("power"), .init("clock"), .init("wifi"), .init("volume"), .init("proxy"), .init("ime"), .init("audioVisualizer")]
+        [.init("general"), .init("network"), .init("cpu"), .init("power"), .init("clock"), .init("wifi"), .init("volume"), .init("proxy"), .init("ime"), .init("audioVisualizer"), .init("nowPlaying")]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("general"), .init("network"), .init("cpu"), .init("power"), .init("clock"), .init("wifi"), .init("volume"), .init("proxy"), .init("ime"), .init("audioVisualizer")]
+        [.init("general"), .init("network"), .init("cpu"), .init("power"), .init("clock"), .init("wifi"), .init("volume"), .init("proxy"), .init("ime"), .init("audioVisualizer"), .init("nowPlaying")]
     }
 
     func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("general"), .init("network"), .init("cpu"), .init("power"), .init("clock"), .init("wifi"), .init("volume"), .init("proxy"), .init("ime"), .init("audioVisualizer")]
+        [.init("general"), .init("network"), .init("cpu"), .init("power"), .init("clock"), .init("wifi"), .init("volume"), .init("proxy"), .init("ime"), .init("audioVisualizer"), .init("nowPlaying")]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -187,6 +191,7 @@ extension SettingsWindowController: NSToolbarDelegate {
         case "proxy": symbol = "shippingbox"
         case "ime": symbol = "keyboard"
         case "audioVisualizer": symbol = "waveform"
+        case "nowPlaying": symbol = "music.note"
         default: return nil
         }
         item.label = Self.toolbarLabel(itemIdentifier.rawValue)

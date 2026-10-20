@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-14
+            triple: arm64-apple-macosx
+          - arch: x86_64
+            os: macos-13
+            triple: x86_64-apple-macosx
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+
+      - name: Build release binary
+        run: |
+          swift build -c release --triple ${{ matrix.triple }}
+          # 验证生成的文件
+          file .build/${{ matrix.triple }}/release/NetSpeedBar || file .build/release/NetSpeedBar
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+          path: |
+            .build/${{ matrix.triple }}/release/NetSpeedBar
+            .build/release/NetSpeedBar
+          if-no-files-found: error
+
+  package:
+    name: Package Universal App & Publish Release
+    needs: build
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download arm64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: binary-arm64
+          path: artifacts/arm64
+
+      - name: Download x86_64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: binary-x86_64
+          path: artifacts/x86_64
+
+      - name: Create Universal Binary
+        run: |
+          mkdir -p dist/bin
+          # 定位各架构产物
+          ARM_BIN=$(find artifacts/arm64 -type f -name "NetSpeedBar" | head -n 1)
+          X86_BIN=$(find artifacts/x86_64 -type f -name "NetSpeedBar" | head -n 1)
+          
+          echo "ARM binary: $ARM_BIN"
+          echo "x86 binary: $X86_BIN"
+          
+          lipo -create -output dist/bin/NetSpeedBar "$ARM_BIN" "$X86_BIN"
+          lipo -info dist/bin/NetSpeedBar
+
+      - name: Import Apple Certificate (Optional)
+        id: cert
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+        run: |
+          if [ -n "$MACOS_CERTIFICATE" ]; then
+            echo "Importing Developer ID Certificate..."
+            KEYCHAIN_PATH=$RUNNER_TEMP/build.keychain
+            KEYCHAIN_PWD=$(openssl rand -base64 24)
+            security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+
+            CERT_PATH=$RUNNER_TEMP/certificate.p12
+            echo "$MACOS_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$MACOS_CERTIFICATE_PWD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+
+            # 提取证书身份名
+            SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application" | head -n 1 | awk -F '"' '{print $2}')
+            echo "sign_identity=$SIGN_IDENTITY" >> $GITHUB_OUTPUT
+            echo "has_cert=true" >> $GITHUB_OUTPUT
+          else
+            echo "No MACOS_CERTIFICATE secret set, falling back to ad-hoc signing"
+            echo "sign_identity=-" >> $GITHUB_OUTPUT
+            echo "has_cert=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Package .app bundle and ZIP
+        env:
+          SIGN_IDENTITY: ${{ steps.cert.outputs.sign_identity }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "Packaging version: $VERSION"
+          ./Scripts/package_app.sh dist/bin/NetSpeedBar "$VERSION" dist
+
+      - name: Notarize App (Optional)
+        if: steps.cert.outputs.has_cert == 'true' && env.APPLE_ID != ''
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ZIP_PATH="dist/NetSpeedBar-${VERSION}-macOS.zip"
+          echo "Submitting $ZIP_PATH for notarization..."
+          xcrun notarytool submit "$ZIP_PATH" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+
+          # 附加公证票据
+          xcrun stapler staple "dist/NetSpeedBar.app"
+          # 重新打 zip
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent "NetSpeedBar.app" "NetSpeedBar-${VERSION}-macOS.zip"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ZIP_NAME="NetSpeedBar-${VERSION}-macOS.zip"
+          TAG_NAME="${GITHUB_REF_NAME}"
+
+          # 生成 Release Notes 并在 GitHub 创建 Release
+          gh release create "$TAG_NAME" "dist/${ZIP_NAME}" \
+            --title "NetSpeedBar ${TAG_NAME}" \
+            --generate-notes

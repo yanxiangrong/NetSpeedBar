@@ -14,6 +14,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var proxyStatusItem: NSStatusItem?
     private var imeStatusItem: NSStatusItem?
     private var audioVisualizerStatusItem: NSStatusItem?
+    private var nowPlayingStatusItem: NSStatusItem?
 
     /// 每个组件独立菜单（分开模式）；合并模式用 combinedMenu
     private var networkMenu: NSMenu!
@@ -25,6 +26,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var proxyMenu: NSMenu!
     private var imeMenu: NSMenu!
     private var audioVisualizerMenu: NSMenu!
+    private var nowPlayingMenu: NSMenu!
     private var combinedMenu: NSMenu!
 
     private var timer: Timer?
@@ -34,6 +36,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var cumulativeOut: [String: UInt64] = [:]
 
     private var blinkTimer: Timer?
+    private var scrollTimer: Timer?
     private var upPhase: Double = 0
     private var downPhase: Double = 0
     private var lastUploadSpeed: Double = 0
@@ -86,7 +89,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // Volume
     private var latestVolumeSample: VolumeSample?
-    private var volumeListeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+    private var volumeHasDevice: Bool = VolumeMonitor.hasOutputDevice
+    private var volumeObserver: VolumeObserverToken?
 
     // Proxy
     private var proxyMonitor: ProxyMonitor?
@@ -95,6 +99,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // IME
     private var latestIMESample: IMESample?
     private var imeObserver: NSObjectProtocol?
+
+    // Now Playing
+    private var latestNowPlayingSample: NowPlayingSample?
 
     // Audio Visualizer
     private var audioTapManager: AudioTapManager?
@@ -127,6 +134,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         setupWiFiMonitorIfNeeded()
         setupIMEMonitorIfNeeded()
         setupAudioVisualizerIfNeeded()
+        setupNowPlayingMonitorIfNeeded()
         rebuildStatusItems()
         applySettings()
         startTimer()
@@ -142,13 +150,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     deinit {
         timer?.invalidate()
         blinkTimer?.invalidate()
+        scrollTimer?.invalidate()
         stopVisualizerTimer()
         audioTapManager?.stop()
         detachSpectrumView()
         proxyMonitor?.stop()
-        VolumeMonitor.removeListeners(volumeListeners)
+        volumeObserver?.stop()
         wifiEventMonitor?.stop()
         if let token = imeObserver { IMEMonitor.removeObserver(token) }
+        NowPlayingMonitor.stop()
         NotificationCenter.default.removeObserver(self)
         if let src = powerSourceRunLoop {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .defaultMode)
@@ -174,7 +184,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private var volumeVisible: Bool {
-        Settings.shared.showVolume && VolumeMonitor.hasOutputDevice
+        Settings.shared.showVolume && volumeHasDevice
     }
 
     private var proxyVisible: Bool {
@@ -191,9 +201,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         Settings.shared.showAudioVisualizer && AudioTapManager.isSupported
     }
 
+    private var nowPlayingVisible: Bool {
+        guard Settings.shared.showNowPlaying else { return false }
+        if Settings.shared.nowPlayingHideWhenIdle {
+            return latestNowPlayingSample?.isPlaying ?? false
+        }
+        return true
+    }
+
     private func removeAllStatusItems() {
         for item in [mainStatusItem, networkStatusItem, cpuStatusItem, powerStatusItem,
-                     clockStatusItem, wifiStatusItem, volumeStatusItem, proxyStatusItem, imeStatusItem, audioVisualizerStatusItem] {
+                     clockStatusItem, wifiStatusItem, volumeStatusItem, proxyStatusItem, imeStatusItem, audioVisualizerStatusItem, nowPlayingStatusItem] {
             if let item = item { NSStatusBar.system.removeStatusItem(item) }
         }
         mainStatusItem = nil
@@ -206,6 +224,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         proxyStatusItem = nil
         imeStatusItem = nil
         audioVisualizerStatusItem = nil
+        nowPlayingStatusItem = nil
     }
 
     private func rebuildStatusItems() {
@@ -270,6 +289,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                         audioVisualizerStatusItem?.autosaveName = "NetSpeedBar.audioVisualizer"
                         audioVisualizerStatusItem?.menu = audioVisualizerMenu
                     }
+                case "nowPlaying":
+                    // 只要开关打开就创建 item，播放状态靠 isVisible 切换，
+                    // 避免换歌瞬间 remove/重建导致整条菜单栏闪烁
+                    if settings.showNowPlaying {
+                        nowPlayingStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                        nowPlayingStatusItem?.autosaveName = "NetSpeedBar.nowPlaying"
+                        nowPlayingStatusItem?.menu = nowPlayingMenu
+                        nowPlayingStatusItem?.isVisible = nowPlayingVisible
+                    }
                 default: break
                 }
             }
@@ -292,6 +320,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         proxyMenu = NSMenu(); proxyMenu.delegate = self
         imeMenu = NSMenu(); imeMenu.delegate = self
         audioVisualizerMenu = NSMenu(); audioVisualizerMenu.delegate = self
+        nowPlayingMenu = NSMenu(); nowPlayingMenu.delegate = self
         combinedMenu = NSMenu(); combinedMenu.delegate = self
     }
 
@@ -320,15 +349,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func setupVolumeListenersIfNeeded() {
-        VolumeMonitor.removeListeners(volumeListeners)
-        volumeListeners = []
+        volumeObserver?.stop()
+        volumeObserver = nil
         guard Settings.shared.showVolume else { return }
-        volumeListeners = VolumeMonitor.addListeners { [weak self] in
+        volumeObserver = VolumeMonitor.startObserving { [weak self] sample in
             guard let self = self else { return }
-            self.latestVolumeSample = VolumeMonitor.snapshot()
+            self.latestVolumeSample = sample
+            self.volumeHasDevice = (sample != nil)
             self.renderStatusBar()
         }
-        latestVolumeSample = VolumeMonitor.snapshot()
     }
 
     /// Wi-Fi 事件监听：用 CoreWLAN 事件（电源/连接/RSSI）替代定时轮询
@@ -356,6 +385,47 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             self.renderStatusBar()
         }
         latestIMESample = IMEMonitor.snapshot()
+    }
+
+    /// 换歌瞬间 helper 常短暂推送「空 / 未播放」状态，若立即隐藏会让整个组件（分离模式下
+    /// 甚至是整条菜单栏）消失再出现。这里给「变不可见」的更新加宽限期，期间恢复播放则取消。
+    private static let nowPlayingHideGrace: TimeInterval = 1.2
+    private var nowPlayingHideWork: DispatchWorkItem?
+
+    private func applyNowPlayingSample(_ sample: NowPlayingSample?) {
+        nowPlayingHideWork?.cancel()
+        nowPlayingHideWork = nil
+
+        let isPlaying = sample?.isPlaying == true
+        if isPlaying || latestNowPlayingSample == nil {
+            latestNowPlayingSample = sample
+            renderStatusBar()
+            return
+        }
+
+        let pending = sample
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.nowPlayingHideWork = nil
+            self.latestNowPlayingSample = pending
+            self.renderStatusBar()
+        }
+        nowPlayingHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.nowPlayingHideGrace, execute: work)
+    }
+
+    /// Now Playing 监听：helper 进程流式推送状态变更，无需轮询拉取
+    private func setupNowPlayingMonitorIfNeeded() {
+        guard Settings.shared.showNowPlaying, NowPlayingMonitor.isSupported else {
+            NowPlayingMonitor.stop()
+            nowPlayingHideWork?.cancel()
+            nowPlayingHideWork = nil
+            latestNowPlayingSample = nil
+            return
+        }
+        NowPlayingMonitor.start { [weak self] sample in
+            self?.applyNowPlayingSample(sample)
+        }
     }
 
 
@@ -565,6 +635,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
         }
 
+        // Now Playing：helper 推送状态更新；播放中每个 tick 重绘，推动进度条平滑前移
+        var updateNowPlaying = false
+        if settings.showNowPlaying,
+           nowPlayingVisible,
+           (latestNowPlayingSample?.isPlaying ?? false) {
+            updateNowPlaying = true
+        }
+
         let updateDisplay = tickCount >= displayEveryN
         if updateDisplay {
             tickCount = 0
@@ -609,7 +687,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         if settings.blinkActive {
             // blink timer handles rendering
-        } else if updateDisplay || updateCPU || updatePower || updateClock || updateIME {
+        } else if updateDisplay || updateCPU || updatePower || updateClock || updateIME || updateNowPlaying {
             renderStatusBar()
         }
 
@@ -666,6 +744,35 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func stopBlinkTimer() {
         blinkTimer?.invalidate()
         blinkTimer = nil
+    }
+
+    // MARK: - Scrolling title
+
+    /// 超长歌名滚动模式下的驱动定时器：以 30fps 重绘，画面随绝对时间平滑移动。
+    private static let scrollTickInterval: Double = 1.0 / 30.0
+
+    @objc private func scrollTick() {
+        renderStatusBar()
+    }
+
+    private func updateScrollTimer() {
+        let shouldRun = Settings.shared.nowPlayingOverflow == .scroll
+            && nowPlayingVisible
+            && (latestNowPlayingSample?.isPlaying ?? false)
+        if shouldRun {
+            guard scrollTimer == nil else { return }
+            scrollTimer = Timer.scheduledTimer(
+                timeInterval: Self.scrollTickInterval,
+                target: self,
+                selector: #selector(scrollTick),
+                userInfo: nil,
+                repeats: true
+            )
+            RunLoop.current.add(scrollTimer!, forMode: .common)
+        } else {
+            scrollTimer?.invalidate()
+            scrollTimer = nil
+        }
     }
 
     // MARK: - Rendering
@@ -751,6 +858,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         ComponentRenderer.IMEContext(sample: latestIMESample, systemIcon: IMEMonitor.currentIconImage())
     }
 
+    private var nowPlayingContext: ComponentRenderer.NowPlayingContext {
+        ComponentRenderer.NowPlayingContext(sample: latestNowPlayingSample)
+    }
+
     private func renderNetworkImage(menuBarHeight: CGFloat) -> NSImage {
         ComponentRenderer.renderNetwork(ctx: networkContext, menuBarHeight: menuBarHeight)
     }
@@ -786,7 +897,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         ComponentRenderer.renderIME(ctx: imeContext, menuBarHeight: menuBarHeight)
     }
 
+    private func renderNowPlayingImage(menuBarHeight: CGFloat) -> (NSImage, Bool) {
+        ComponentRenderer.renderNowPlaying(ctx: nowPlayingContext, menuBarHeight: menuBarHeight)
+    }
+
     private func renderStatusBar() {
+        let t0 = CFAbsoluteTimeGetCurrent()
         let settings = Settings.shared
         let showCPU = settings.showCPU
         let menuBarHeight = NSStatusBar.system.thickness
@@ -866,9 +982,31 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             } else if settings.separateComponents {
                 detachSpectrumView()
             }
+            if let item = nowPlayingStatusItem {
+                // 播放/空闲只切换可见性，不重建 status item（重建会让整条菜单栏闪没）
+                let visible = nowPlayingVisible
+                if item.isVisible != visible { item.isVisible = visible }
+                if visible {
+                    let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
+                    let locked = lockedImage(id: "nowPlaying", image: npImage, menuBarHeight: menuBarHeight)
+                    locked.isTemplate = isTemplate
+                    item.button?.image = locked
+                    item.button?.title = ""
+                } else if item.button?.image != nil {
+                    item.button?.image = nil
+                }
+            }
         } else {
             renderCombined(menuBarHeight: menuBarHeight, showCPU: showCPU, isCoreGrid: isCoreGrid)
         }
+
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        if ms > 30 {
+            NSLog("NetSpeedBar: slow render %.1fms", ms)
+        }
+
+        // 滚动模式下保持 30fps 重绘（时间驱动，无需额外状态）
+        updateScrollTimer()
     }
 
     // MARK: - Combined Rendering (order-driven)
@@ -956,6 +1094,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 let width = SpectrumView.actualWidth(for: settings.audioVisualizerWidth, style: settings.audioVisualizerStyle, bandCount: settings.audioVisualizerBands)
                 segments.append(RenderSegment(id: id, image: nil, width: ceil(width)))
                 hasAudioVisualizer = true
+            case "nowPlaying":
+                guard nowPlayingVisible else { continue }
+                let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
+                if !isTemplate { allTemplate = false }
+                let npLocked = lockedImage(id: "nowPlaying", image: npImage, menuBarHeight: menuBarHeight)
+                segments.append(RenderSegment(id: id, image: npLocked, width: npLocked.size.width))
             default:
                 break
             }
@@ -1077,6 +1221,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var lastProxyVisible: Bool?
     private var lastShowIME: Bool?
     private var lastPowerMetric: PowerMetric?
+    private var lastShowNowPlaying: Bool?
 
     private func applySettings() {
         let settings = Settings.shared
@@ -1104,6 +1249,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         setupIMEMonitorIfNeeded()
         // 音频频谱随设置启停
         setupAudioVisualizerIfNeeded()
+        // 正在播放监听随设置启停
+        setupNowPlayingMonitorIfNeeded()
 
         let needsRebuild = lastSeparate != settings.separateComponents
             || lastComponentOrder != settings.componentOrder
@@ -1116,6 +1263,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             || lastProxyVisible != proxyVisible
             || lastShowIME != imeVisible
             || lastAudioVisualizerVisible != audioVisualizerVisible
+            || lastShowNowPlaying != settings.showNowPlaying
         lastSeparate = settings.separateComponents
         lastComponentOrder = settings.componentOrder
         lastShowNetwork = networkVisible
@@ -1127,6 +1275,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         lastProxyVisible = proxyVisible
         lastShowIME = imeVisible
         lastAudioVisualizerVisible = audioVisualizerVisible
+        lastShowNowPlaying = settings.showNowPlaying
 
         if needsRebuild {
             detachSpectrumView()
@@ -1215,7 +1364,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         if volumeVisible {
-            if latestVolumeSample == nil { latestVolumeSample = VolumeMonitor.snapshot() }
+            if latestVolumeSample == nil {
+                VolumeMonitor.snapshotAsync { [weak self] sample in
+                    guard let self = self else { return }
+                    self.latestVolumeSample = sample
+                    self.volumeHasDevice = (sample != nil)
+                    self.renderStatusBar()
+                }
+            }
         } else {
             latestVolumeSample = nil
         }
@@ -1229,6 +1385,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let menuHeaderFont = NSFont.boldSystemFont(ofSize: 12)
 
     func menuWillOpen(_ menu: NSMenu) {
+        let t0 = CFAbsoluteTimeGetCurrent()
         menu.removeAllItems()
 
         if menu === combinedMenu {
@@ -1260,7 +1417,30 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else if menu === audioVisualizerMenu {
             buildAudioVisualizerSection(menu, showHeader: false)
             appendFooter(menu)
+        } else if menu === nowPlayingMenu {
+            buildNowPlayingSection(menu, showHeader: false)
+            appendFooter(menu)
         }
+
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+        if ms > 15 {
+            NSLog("NetSpeedBar: slow menu build %.1fms (%@)", ms, menuName(for: menu))
+        }
+    }
+
+    private func menuName(for menu: NSMenu) -> String {
+        if menu === combinedMenu { return "combined" }
+        if menu === networkMenu { return "network" }
+        if menu === cpuMenu { return "cpu" }
+        if menu === powerMenu { return "power" }
+        if menu === clockMenu { return "clock" }
+        if menu === wifiMenu { return "wifi" }
+        if menu === volumeMenu { return "volume" }
+        if menu === proxyMenu { return "proxy" }
+        if menu === imeMenu { return "ime" }
+        if menu === audioVisualizerMenu { return "audioVisualizer" }
+        if menu === nowPlayingMenu { return "nowPlaying" }
+        return "unknown"
     }
 
     /// 合并菜单：每个可见组件做成一个带标题的子菜单，避免主菜单过长
@@ -1300,6 +1480,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             case "audioVisualizer":
                 guard audioVisualizerVisible else { continue }
                 addSubmenu(to: menu, title: L("Audio Visualizer"), symbol: "waveform") { self.buildAudioVisualizerSection($0, showHeader: false) }
+            case "nowPlaying":
+                guard nowPlayingVisible else { continue }
+                addSubmenu(to: menu, title: L("Now Playing"), symbol: "music.note") { self.buildNowPlayingSection($0, showHeader: false) }
             default: break
             }
         }
@@ -1319,6 +1502,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func appendFooter(_ menu: NSMenu) {
         menu.addItem(.separator())
+        let checkUpdateItem = NSMenuItem(title: L("Check for Updates…"), action: #selector(checkForUpdates), keyEquivalent: "")
+        checkUpdateItem.target = self
+        menu.addItem(checkUpdateItem)
         let settingsItem = NSMenuItem(title: L("Settings…"), action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -1564,7 +1750,86 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(actionItem(L("Open Keyboard Settings…"), #selector(openKeyboardSettings)))
     }
 
+    private func buildNowPlayingSection(_ menu: NSMenu, showHeader: Bool) {
+        if showHeader {
+            menu.addItem(disabledItem(L("Now Playing"), font: menuHeaderFont))
+            menu.addItem(.separator())
+        }
+        guard let s = latestNowPlayingSample else {
+            menu.addItem(disabledItem(L("Not Playing")))
+            return
+        }
+
+        // 大封面（自定义 view，突破菜单项最大高度限制）
+        if let art = s.artwork {
+            addArtworkMenuImage(art, to: menu)
+        }
+
+        let titleItem = disabledItem(s.title.isEmpty ? "—" : s.title, font: menuHeaderFont)
+        menu.addItem(titleItem)
+        if !s.artist.isEmpty {
+            menu.addItem(disabledItem(s.artist))
+        }
+        if !s.album.isEmpty {
+            menu.addItem(disabledItem(s.album))
+        }
+        menu.addItem(.separator())
+
+        if s.duration > 0 {
+            let elapsed = s.extrapolatedElapsed()
+            menu.addItem(disabledItem("\(formatTime(elapsed))  /  \(formatTime(s.duration))"))
+        }
+        menu.addItem(disabledItem(s.isPlaying ? L("Playing") : L("Paused")))
+        menu.addItem(.separator())
+
+        // 播放控制：上一首 / 播放或暂停 / 下一首
+        let symbolSize = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        let prev = actionItem(L("Previous"), #selector(nowPlayingPrevious))
+        prev.image = NSImage(systemSymbolName: "backward.fill", accessibilityDescription: nil)?.withSymbolConfiguration(symbolSize)
+        menu.addItem(prev)
+        let toggle = actionItem(L("Play/Pause"), #selector(nowPlayingTogglePlayPause))
+        toggle.image = NSImage(systemSymbolName: s.isPlaying ? "pause.fill" : "play.fill", accessibilityDescription: nil)?.withSymbolConfiguration(symbolSize)
+        menu.addItem(toggle)
+        let next = actionItem(L("Next"), #selector(nowPlayingNext))
+        next.image = NSImage(systemSymbolName: "forward.fill", accessibilityDescription: nil)?.withSymbolConfiguration(symbolSize)
+        menu.addItem(next)
+        menu.addItem(.separator())
+
+        if s.appPID > 0, NSRunningApplication(processIdentifier: pid_t(s.appPID)) != nil {
+            let name = s.appDisplayName.isEmpty ? L("Music App") : s.appDisplayName
+            menu.addItem(actionItem(String(format: L("Open %@…"), name), #selector(openNowPlayingApp)))
+        }
+    }
+
+    /// 在菜单中插入一张大尺寸封面图
+    private func addArtworkMenuImage(_ image: NSImage, to menu: NSMenu) {
+        let size: CGFloat = 128
+        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        item.isEnabled = false
+
+        let imageView = NSImageView(frame: NSRect(x: 24, y: 8, width: size, height: size))
+        imageView.image = image
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.wantsLayer = true
+        imageView.layer?.cornerRadius = 10
+        imageView.layer?.masksToBounds = true
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: size + 40, height: size + 16))
+        container.addSubview(imageView)
+        item.view = container
+        menu.addItem(item)
+    }
+
+    private func formatTime(_ interval: TimeInterval) -> String {
+        let s = max(0, Int(interval.rounded()))
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
     // MARK: - Actions
+
+    @objc private func checkForUpdates() {
+        AppUpdater.shared.checkForUpdates(interactive: true)
+    }
 
     @objc private func openSettings() {
         SettingsWindowController.show()
@@ -1590,6 +1855,24 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func openNowPlayingApp() {
+        guard let pid = latestNowPlayingSample?.appPID, pid > 0,
+              let app = NSRunningApplication(processIdentifier: pid_t(pid)) else { return }
+        app.activate(options: [.activateAllWindows])
+    }
+
+    @objc private func nowPlayingPrevious() {
+        NowPlayingAdapter.send(command: 5) // kMRAPreviousTrack
+    }
+
+    @objc private func nowPlayingTogglePlayPause() {
+        NowPlayingAdapter.send(command: 2) // kMRATogglePlayPause
+    }
+
+    @objc private func nowPlayingNext() {
+        NowPlayingAdapter.send(command: 4) // kMRANextTrack
     }
 
     @objc private func toggleWiFiPower() {
@@ -1669,10 +1952,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func selectOutputDevice(_ sender: NSMenuItem) {
         guard let num = sender.representedObject as? NSNumber else { return }
         VolumeMonitor.setDefaultOutputDevice(AudioDeviceID(num.uint32Value))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.setupVolumeListenersIfNeeded()
-            self?.latestVolumeSample = VolumeMonitor.snapshot()
-            self?.renderStatusBar()
+        VolumeMonitor.snapshotAsync { [weak self] sample in
+            guard let self = self else { return }
+            self.latestVolumeSample = sample
+            self.volumeHasDevice = (sample != nil)
+            self.renderStatusBar()
         }
     }
 
@@ -1811,14 +2095,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         if audioTapManager == nil {
-            audioTapManager = AudioTapManager(ringBuffer: audioRingBuffer)
+            let manager = AudioTapManager(ringBuffer: audioRingBuffer)
+            manager.onSampleRateChange = { [weak self] rate in
+                self?.audioFFTAnalyzer.setSampleRate(rate)
+            }
+            audioTapManager = manager
         }
 
         if let manager = audioTapManager, !manager.isRunning {
-            let ok = manager.start()
-            if ok {
-                audioFFTAnalyzer.setSampleRate(manager.sampleRate)
-            }
+            manager.start()
         }
 
         startVisualizerTimer()
@@ -1865,7 +2150,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        if let snap = VolumeMonitor.snapshot() {
+        if let snap = latestVolumeSample ?? VolumeMonitor.snapshot() {
             menu.addItem(disabledItem("\(L("Output:"))  \(snap.deviceName)"))
         }
         let statusText = (audioTapManager?.isRunning ?? false) ? L("Audio Capture Active") : L("Audio Capture Inactive")

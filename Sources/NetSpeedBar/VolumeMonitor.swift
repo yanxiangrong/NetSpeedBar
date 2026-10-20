@@ -253,37 +253,122 @@ enum VolumeMonitor {
 
     // MARK: - Listeners
 
-    /// 注册默认设备/音量/静音变化监听，回调切主线程
-    static func addListeners(_ handler: @escaping () -> Void) -> [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] {
-        var registered: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
-        let queue = DispatchQueue.main
-        let block: AudioObjectPropertyListenerBlock = { _, _ in
-            DispatchQueue.main.async { handler() }
-        }
+    private static let listenerQueue = DispatchQueue(label: "com.netspeedbar.volumemonitor", qos: .utility)
 
-        var defAddr = address(kAudioHardwarePropertyDefaultOutputDevice)
-        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defAddr, queue, block) == noErr {
-            registered.append((AudioObjectID(kAudioObjectSystemObject), defAddr, block))
-        }
-
-        let dev = defaultOutputDevice
-        if dev != AudioDeviceID(kAudioObjectUnknown) {
-            var volAddr = address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain)
-            if AudioObjectAddPropertyListenerBlock(dev, &volAddr, queue, block) == noErr {
-                registered.append((dev, volAddr, block))
-            }
-            var muteAddr = address(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain)
-            if AudioObjectAddPropertyListenerBlock(dev, &muteAddr, queue, block) == noErr {
-                registered.append((dev, muteAddr, block))
+    /// 异步采样默认输出设备音量，完成后切回主线程回调，避免蓝牙握手期间 CoreAudio IPC 阻塞主线程
+    static func snapshotAsync(_ completion: @escaping (VolumeSample?) -> Void) {
+        listenerQueue.async {
+            let sample = snapshot()
+            DispatchQueue.main.async {
+                completion(sample)
             }
         }
-        return registered
     }
 
-    static func removeListeners(_ listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)]) {
-        for (obj, addr, block) in listeners {
-            var a = addr
-            AudioObjectRemovePropertyListenerBlock(obj, &a, DispatchQueue.main, block)
+    /// 注册默认设备/音量/静音变化监听：
+    /// - 监听回调在后台串行队列触发并采样
+    /// - 当默认输出设备变化（如连接/断开蓝牙耳机）时自动重新绑定新设备的音量与静音监听
+    static func startObserving(onChange: @escaping (VolumeSample?) -> Void) -> VolumeObserverToken {
+        let token = VolumeObserverToken(queue: listenerQueue, onChange: onChange)
+        token.start()
+        return token
+    }
+}
+
+final class VolumeObserverToken: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private let onChange: (VolumeSample?) -> Void
+    private var defaultDeviceBlock: AudioObjectPropertyListenerBlock?
+    private var deviceListeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+    private var currentDeviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    private var stopped = false
+
+    init(queue: DispatchQueue, onChange: @escaping (VolumeSample?) -> Void) {
+        self.queue = queue
+        self.onChange = onChange
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            var defAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                guard let self, !self.stopped else { return }
+                self.rebindDeviceListenersOnQueue()
+                let sample = VolumeMonitor.snapshot()
+                let cb = self.onChange
+                DispatchQueue.main.async { cb(sample) }
+            }
+            if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defAddr, self.queue, defBlock) == noErr {
+                self.defaultDeviceBlock = defBlock
+            }
+            self.rebindDeviceListenersOnQueue()
+            let initial = VolumeMonitor.snapshot()
+            let cb = self.onChange
+            DispatchQueue.main.async { cb(initial) }
         }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.stopped = true
+            if let defBlock = self.defaultDeviceBlock {
+                var defAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defAddr, self.queue, defBlock)
+                self.defaultDeviceBlock = nil
+            }
+            self.removeDeviceListenersOnQueue()
+        }
+    }
+
+    private func rebindDeviceListenersOnQueue() {
+        let newDev = VolumeMonitor.defaultOutputDevice
+        guard newDev != currentDeviceID else { return }
+        removeDeviceListenersOnQueue()
+        currentDeviceID = newDev
+        guard newDev != AudioDeviceID(kAudioObjectUnknown) else { return }
+
+        let propBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, !self.stopped else { return }
+            let sample = VolumeMonitor.snapshot()
+            let cb = self.onChange
+            DispatchQueue.main.async { cb(sample) }
+        }
+
+        let selectors: [(AudioObjectPropertySelector, AudioObjectPropertyElement)] = [
+            (kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyElementMain),
+            (kAudioDevicePropertyVolumeScalar, 1),
+            (kAudioDevicePropertyVolumeScalar, 2),
+            (kAudioDevicePropertyMute, kAudioObjectPropertyElementMain),
+        ]
+        for (sel, elem) in selectors {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: sel,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: elem
+            )
+            if AudioObjectHasProperty(newDev, &addr),
+               AudioObjectAddPropertyListenerBlock(newDev, &addr, queue, propBlock) == noErr {
+                deviceListeners.append((newDev, addr, propBlock))
+            }
+        }
+    }
+
+    private func removeDeviceListenersOnQueue() {
+        for (obj, addr, block) in deviceListeners {
+            var a = addr
+            AudioObjectRemovePropertyListenerBlock(obj, &a, queue, block)
+        }
+        deviceListeners.removeAll()
+        currentDeviceID = AudioDeviceID(kAudioObjectUnknown)
     }
 }

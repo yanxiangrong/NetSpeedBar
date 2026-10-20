@@ -15,9 +15,14 @@ final class AudioTapManager: @unchecked Sendable {
     let ringBuffer: AudioRingBuffer
     private(set) var isRunning: Bool = false
     private(set) var sampleRate: Double = 48000.0
+    var onSampleRateChange: ((Double) -> Void)?
     fileprivate var channelCount: UInt32 = 2
     fileprivate let monoBuffer: UnsafeMutablePointer<Float>
     fileprivate let monoCapacity: Int = 8192
+
+    private let workQueue = DispatchQueue(label: "com.netspeedbar.audiotap", qos: .utility)
+    private var restartWorkItem: DispatchWorkItem?
+    private var desiredRunning: Bool = false
 
     private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
@@ -32,27 +37,72 @@ final class AudioTapManager: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        workQueue.sync {
+            restartWorkItem?.cancel()
+            restartWorkItem = nil
+            unregisterDeviceChangeListenerOnQueue()
+            cleanupHardwareOnQueue()
+        }
         monoBuffer.deinitialize(count: monoCapacity)
         monoBuffer.deallocate()
     }
 
-    /// 启动系统音频捕获
-    @discardableResult
-    func start() -> Bool {
-        guard !isRunning else { return true }
-        guard #available(macOS 14.2, *) else {
-            return false
-        }
+    /// 启动系统音频捕获（在后台队列执行 CoreAudio IPC，避免蓝牙设备切换时阻塞主线程）
+    func start() {
+        guard #available(macOS 14.2, *) else { return }
 
         Self.checkAndRequestPermissionIfNeeded { [weak self] granted in
             if granted {
-                DispatchQueue.main.async {
-                    self?.restart()
-                }
+                self?.restart()
             }
         }
 
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            self.desiredRunning = true
+            self.registerDeviceChangeListenerOnQueue()
+            guard !self.isRunning else { return }
+            _ = self.startOnQueue()
+        }
+    }
+
+    /// 停止系统音频捕获并销毁聚合设备及 Tap（后台队列异步执行）
+    func stop() {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            self.desiredRunning = false
+            self.restartWorkItem?.cancel()
+            self.restartWorkItem = nil
+            self.unregisterDeviceChangeListenerOnQueue()
+            guard self.isRunning || self.tapID != AudioObjectID(kAudioObjectUnknown) else { return }
+            self.isRunning = false
+            self.cleanupHardwareOnQueue()
+            self.ringBuffer.reset()
+        }
+    }
+
+    /// 重启捕获（在默认音频输出设备切换后防抖并异步执行，防止蓝牙握手阻塞 UI）
+    func restart() {
+        workQueue.async { [weak self] in
+            guard let self, self.desiredRunning else { return }
+            self.restartWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.desiredRunning else { return }
+                guard #available(macOS 14.2, *) else { return }
+                self.isRunning = false
+                self.cleanupHardwareOnQueue()
+                self.ringBuffer.reset()
+                _ = self.startOnQueue()
+            }
+            self.restartWorkItem = item
+            // 蓝牙耳机连接瞬间 CoreAudio 会连续触发多次设备变更且正在建立 A2DP 通道，
+            // 延迟 350ms 合并重建请求，避开蓝牙握手锁争用高峰
+            self.workQueue.asyncAfter(deadline: .now() + 0.35, execute: item)
+        }
+    }
+
+    @available(macOS 14.2, *)
+    private func startOnQueue() -> Bool {
         // 1. 创建全局系统音频 Tap（排除本进程音频）
         let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
         tapDesc.uuid = UUID()
@@ -122,7 +172,14 @@ final class AudioTapManager: @unchecked Sendable {
         var asbd = AudioStreamBasicDescription()
         var asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
         if AudioObjectGetPropertyData(createdAggregateID, &formatAddr, 0, nil, &asbdSize, &asbd) == noErr {
-            if asbd.mSampleRate > 0 { self.sampleRate = asbd.mSampleRate }
+            if asbd.mSampleRate > 0 {
+                self.sampleRate = asbd.mSampleRate
+                let newRate = asbd.mSampleRate
+                let cb = self.onSampleRateChange
+                DispatchQueue.main.async {
+                    cb?(newRate)
+                }
+            }
             if asbd.mChannelsPerFrame > 0 { self.channelCount = asbd.mChannelsPerFrame }
         }
 
@@ -131,7 +188,7 @@ final class AudioTapManager: @unchecked Sendable {
         var proc: AudioDeviceIOProcID?
         status = AudioDeviceCreateIOProcID(createdAggregateID, audioTapIOProc, clientData, &proc)
         guard status == noErr, let validProc = proc else {
-            cleanupHardware()
+            cleanupHardwareOnQueue()
             return false
         }
         self.ioProcID = validProc
@@ -139,31 +196,15 @@ final class AudioTapManager: @unchecked Sendable {
         // 6. 启动音频设备
         status = AudioDeviceStart(createdAggregateID, validProc)
         guard status == noErr else {
-            cleanupHardware()
+            cleanupHardwareOnQueue()
             return false
         }
 
         self.isRunning = true
-        registerDeviceChangeListener()
         return true
     }
 
-    /// 停止系统音频捕获并销毁聚合设备及 Tap
-    func stop() {
-        guard isRunning || tapID != AudioObjectID(kAudioObjectUnknown) else { return }
-        isRunning = false
-        unregisterDeviceChangeListener()
-        cleanupHardware()
-        ringBuffer.reset()
-    }
-
-    /// 重启捕获（在默认音频输出设备切换或系统休眠唤醒后调用）
-    func restart() {
-        stop()
-        _ = start()
-    }
-
-    private func cleanupHardware() {
+    private func cleanupHardwareOnQueue() {
         if let proc = ioProcID, aggregateDeviceID != AudioObjectID(kAudioObjectUnknown) {
             AudioDeviceStop(aggregateDeviceID, proc)
             AudioDeviceDestroyIOProcID(aggregateDeviceID, proc)
@@ -179,29 +220,28 @@ final class AudioTapManager: @unchecked Sendable {
         }
     }
 
-    private func registerDeviceChangeListener() {
+    private func registerDeviceChangeListenerOnQueue() {
+        guard defaultDeviceListener == nil else { return }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async {
-                self?.restart()
-            }
+            self?.restart()
         }
         defaultDeviceListener = block
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.global(qos: .utility), block)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, workQueue, block)
     }
 
-    private func unregisterDeviceChangeListener() {
+    private func unregisterDeviceChangeListenerOnQueue() {
         if let block = defaultDeviceListener {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDefaultOutputDevice,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.global(qos: .utility), block)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, workQueue, block)
             defaultDeviceListener = nil
         }
     }

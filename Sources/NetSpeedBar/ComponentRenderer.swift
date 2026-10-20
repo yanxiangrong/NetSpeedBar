@@ -56,6 +56,11 @@ enum ComponentRenderer {
         var systemIcon: NSImage?
     }
 
+    /// 正在播放组件的动态数据
+    struct NowPlayingContext {
+        var sample: NowPlayingSample?
+    }
+
     // MARK: - Shared Text Layout
 
     struct SpeedLine {
@@ -1279,4 +1284,234 @@ enum ComponentRenderer {
             return true
         }
     }
+
+    // MARK: - Now Playing
+
+    /// 封面缩略图最大边长（菜单栏空间有限）
+    private static let nowPlayingArtworkSize = 18
+    /// 顶部进度条高度
+    private static let nowPlayingProgressHeight: CGFloat = 2
+
+    private static func nowPlayingTruncate(_ text: String, font: NSFont, maxWidth: CGFloat) -> String {
+        guard !text.isEmpty else { return text }
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        if (text as NSString).size(withAttributes: attrs).width <= maxWidth { return text }
+        var result = text
+        while result.count > 1 {
+            result = String(result.dropLast())
+            let candidate = result + "…"
+            if (candidate as NSString).size(withAttributes: attrs).width <= maxWidth { return candidate }
+        }
+        return "…"
+    }
+
+    private static func drawNowPlayingArtwork(at origin: CGPoint, size: CGFloat, image: NSImage) {
+        let rect = NSRect(x: origin.x, y: origin.y, width: size, height: size)
+        let radius = max(3, size * 0.16)
+        let clip = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        // 裁剪仅作用于封面自身，避免泄漏到歌名/进度条的绘制
+        NSGraphicsContext.saveGraphicsState()
+        clip.addClip()
+        NSColor.controlColor.setFill()
+        clip.fill()
+        image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// 渲染正在播放组件；返回图像与是否为模板图（含彩色封面时为 false）。
+    static func renderNowPlaying(ctx: NowPlayingContext, menuBarHeight: CGFloat) -> (image: NSImage, isTemplate: Bool) {
+        let settings = Settings.shared
+        let font = settings.resolvedNowPlayingFont
+        let textColor = NSColor.labelColor
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor]
+
+        // 未播放（占位模式）。关闭「无播放内容时隐藏」时组件常驻，用 ♪ 占位。
+        guard let sample = ctx.sample, sample.isPlaying else {
+            let glyph = "♪"
+            let size = (glyph as NSString).size(withAttributes: attrs)
+            let img = NSImage(size: NSSize(width: ceil(size.width + 2), height: menuBarHeight), flipped: false) { _ in
+                (glyph as NSString).draw(at: NSPoint(x: 1, y: (menuBarHeight - size.height) / 2), withAttributes: attrs)
+                return true
+            }
+            img.isTemplate = true
+            return (img, true)
+        }
+
+        let title = sample.title
+
+        // 封面槽位按设置恒定预留（即使此刻没有封面图），保证组件总宽不随封面到达/缺失跳动
+        let showProgress = settings.nowPlayingShowProgress
+        let artSlotOn = settings.nowPlayingShowArtwork
+        let artSize: CGFloat = artSlotOn ? CGFloat(nowPlayingArtworkSize) : 0
+        let artGap: CGFloat = artSlotOn ? 3 : 0
+        let hasArtwork = artSlotOn && sample.artwork != nil
+
+        // 歌名/进度条区域为固定宽度，组件总宽 = 封面槽 + 固定宽度，不再随歌名长短变化
+        let textRegionW = settings.nowPlayingTextWidth
+        let textX = artSize + artGap
+        let totalWidth = textRegionW > 0 ? artSize + artGap + textRegionW : artSize + artGap
+
+        // ---- 上下两栏布局：上栏歌名（单行），下栏进度条 + 可选的左右时间 ----
+        let timeFont = NSFont.monospacedDigitSystemFont(ofSize: min(9, max(6, font.pointSize - 2)), weight: .regular)
+        let timeAttrs: [NSAttributedString.Key: Any] = [.font: timeFont, .foregroundColor: textColor]
+        let timeProbeH = ("0:00" as NSString).size(withAttributes: timeAttrs).height
+
+        // 两侧时间选项相同：播放时间 / 总时长 / 剩余时间 / 不显示
+        let leftMode: NowPlayingTimeMode = showProgress ? settings.nowPlayingLeftTime : .hidden
+        let rightMode: NowPlayingTimeMode = showProgress ? settings.nowPlayingRightTime : .hidden
+        func timeText(_ mode: NowPlayingTimeMode) -> String {
+            switch mode {
+            case .elapsed: return formatNowPlayingTime(sample.extrapolatedElapsed())
+            case .duration: return sample.duration > 0 ? formatNowPlayingTime(sample.duration) : ""
+            case .remaining: return sample.duration > 0 ? "-" + formatNowPlayingTime(max(0, sample.duration - sample.extrapolatedElapsed())) : ""
+            case .hidden: return ""
+            }
+        }
+        let leftStr = timeText(leftMode)
+        let rightStr = timeText(rightMode)
+        let leftW = leftStr.isEmpty ? 0 : (leftStr as NSString).size(withAttributes: timeAttrs).width
+        let rightW = rightStr.isEmpty ? 0 : (rightStr as NSString).size(withAttributes: timeAttrs).width
+        let timesVisible = !leftStr.isEmpty || !rightStr.isEmpty
+
+        // 两种进度条布局：
+        //   beside（老布局）：时间在进度条两侧同行，进度条标准 2px
+        //   above（新布局）：时间在进度条上方，进度条细 1px、靠底
+        let layout = settings.nowPlayingProgressLayout
+        let timeGapToBar: CGFloat = 0.5
+        let barBottomPad: CGFloat = 0.5
+        let progressH: CGFloat = showProgress ? (layout == .above ? 1 : nowPlayingProgressHeight) : 0
+
+        // 进度行高度：数字行(9px) + 间隙 + 进度条 + 底部留白 = 恰好 11px，一栏即 22/2
+        let rowH: CGFloat
+        if !showProgress {
+            rowH = 0
+        } else if layout == .above && timesVisible {
+            rowH = timeProbeH + timeGapToBar + progressH + barBottomPad
+        } else if timesVisible {
+            rowH = max(timeProbeH + 2, progressH + 1.5)
+        } else {
+            rowH = progressH + 1.5
+        }
+
+        // 进度行固定在顶部或底部（非翻转坐标：y 向上延伸），歌名锚定在另一栏
+        let rowY: CGFloat = settings.nowPlayingProgressPos == .top ? menuBarHeight - rowH : 0
+
+        var barX = textX
+        var barW = textRegionW
+        var barY: CGFloat = 0
+        var timeY: CGFloat = 0
+        var rightX = textX + textRegionW - rightW
+        if !showProgress {
+            barX = 0; barW = 0
+        } else if layout == .above {
+            // 新布局：数字在上、进度条靠底、满宽
+            barY = rowY + barBottomPad
+            timeY = barY + progressH + timeGapToBar
+        } else {
+            // 老布局：时间与进度条同行，时间槽固定宽度避免进度条抖动
+            barY = rowY + (rowH - progressH) / 2
+            timeY = rowY + (rowH - timeProbeH) / 2
+            let anchorTimeStr = formatNowPlayingTime(sample.duration > 0 ? sample.duration : sample.extrapolatedElapsed())
+            let anchorW = (anchorTimeStr as NSString).size(withAttributes: timeAttrs).width
+            let minusW = ("-" as NSString).size(withAttributes: timeAttrs).width
+            let leftSlotW = leftStr.isEmpty ? 0 : anchorW
+            let rightSlotW = rightStr.isEmpty ? 0 : (rightMode == .remaining ? anchorW + minusW : anchorW)
+            let timeGap: CGFloat = 3
+            if !leftStr.isEmpty {
+                barX += leftSlotW + timeGap
+                barW -= leftSlotW + timeGap
+            }
+            if !rightStr.isEmpty { barW -= rightSlotW + timeGap }
+            barW = max(6, barW)
+            rightX = textX + textRegionW - rightSlotW
+        }
+
+        // ---- 上栏：歌名单行，在进度行之上垂直居中 ----
+        let titleFont = font
+        var titleAttrs: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: textColor]
+
+        let scrollMode = settings.nowPlayingOverflow == .scroll
+        let titleRawW = (title as NSString).size(withAttributes: titleAttrs).width
+        let titleScroll = scrollMode && titleRawW > textRegionW && textRegionW > 0
+        let drawnTitle: String = titleScroll ? title : nowPlayingTruncate(title, font: titleFont, maxWidth: textRegionW)
+        let naturalTitleW = titleScroll ? titleRawW : (drawnTitle as NSString).size(withAttributes: titleAttrs).width
+
+        // 两端对齐：未截断时用字间距把文字拉伸到整个区域宽度（Cocoa 的 kern 加在每个字符之后）
+        if !titleScroll, settings.nowPlayingTextAlign == .justified, !drawnTitle.isEmpty, drawnTitle.count > 1, naturalTitleW < textRegionW {
+            titleAttrs[.kern] = (textRegionW - naturalTitleW) / CGFloat(drawnTitle.count)
+        }
+
+        func xFor(_ natural: CGFloat) -> CGFloat {
+            switch settings.nowPlayingTextAlign {
+            case .center: return textX + (textRegionW - natural) / 2
+            case .right: return textX + textRegionW - natural
+            case .left, .justified: return textX
+            }
+        }
+        let titleX = titleScroll ? textX : xFor(naturalTitleW)
+
+        let titleH = (drawnTitle as NSString).size(withAttributes: titleAttrs).height
+        // 进度条在底部 → 歌名靠在上面；进度条在顶部 → 歌名靠在下面
+        let pad: CGFloat = 1
+        let titleY = settings.nowPlayingProgressPos == .bottom
+            ? max(pad, menuBarHeight - titleH - pad)
+            : max(rowH + pad, pad)
+
+        let barColor: NSColor
+        switch settings.nowPlayingProgressColor {
+        case .accent: barColor = .controlAccentColor
+        case .white: barColor = .white
+        case .custom: barColor = NSColor(hex: settings.nowPlayingProgressCustomColor) ?? .controlAccentColor
+        }
+        let forceColor = showProgress && settings.nowPlayingProgressColor != .accent
+
+        let img = NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+            if hasArtwork, let art = sample.artwork {
+                let artY = (menuBarHeight - artSize) / 2
+                drawNowPlayingArtwork(at: NSPoint(x: 0, y: artY), size: artSize, image: art)
+            }
+
+            // 上栏：歌名（超长时滚动）
+            if titleScroll {
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(rect: NSRect(x: textX, y: 0, width: textRegionW, height: menuBarHeight)).addClip()
+                let gap: CGFloat = 24
+                let cycle = naturalTitleW + gap
+                let offset = (CGFloat(CFAbsoluteTimeGetCurrent()) * 18).truncatingRemainder(dividingBy: cycle)
+                (drawnTitle as NSString).draw(at: NSPoint(x: textX - offset, y: titleY), withAttributes: titleAttrs)
+                NSGraphicsContext.restoreGraphicsState()
+            } else {
+                (drawnTitle as NSString).draw(at: NSPoint(x: titleX, y: titleY), withAttributes: titleAttrs)
+            }
+
+            // 进度行：时间数字 + 进度条（布局二种切换）
+            if !leftStr.isEmpty {
+                (leftStr as NSString).draw(at: NSPoint(x: textX, y: timeY), withAttributes: timeAttrs)
+            }
+            if !rightStr.isEmpty {
+                (rightStr as NSString).draw(at: NSPoint(x: rightX, y: timeY), withAttributes: timeAttrs)
+            }
+            if showProgress {
+                let progress = sample.extrapolatedProgress()
+                textColor.withAlphaComponent(0.3).setFill()
+                NSBezierPath(rect: NSRect(x: barX, y: barY, width: barW, height: progressH)).fill()
+                if progress > 0.01 {
+                    barColor.setFill()
+                    NSBezierPath(rect: NSRect(x: barX, y: barY, width: barW * CGFloat(progress), height: progressH)).fill()
+                }
+            }
+            return true
+        }
+
+        let isTemplate = !hasArtwork && !forceColor
+        img.isTemplate = isTemplate
+        return (img, isTemplate)
+    }
+
+    /// 把秒数格式化为 m:ss
+    private static func formatNowPlayingTime(_ interval: TimeInterval) -> String {
+        let s = max(0, Int(interval.rounded()))
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
 }
+

@@ -26,6 +26,7 @@ final class GeneralSettingsView: SettingsFormView {
         "proxy": "Proxy Speed",
         "ime": "Input Source",
         "audioVisualizer": "Audio Visualizer",
+        "nowPlaying": "Now Playing",
     ]
 
     override init(frame frameRect: NSRect) {
@@ -99,6 +100,21 @@ final class GeneralSettingsView: SettingsFormView {
         addSection(title: L("Language"), rows: [
             makeRow(L("Interface Language:"), control: languagePopup),
             makeNote(L("Language changes apply immediately across the app.")),
+        ])
+
+        // 关于与更新
+        let checkUpdateBtn = NSButton(title: L("Check for Updates…"), target: self, action: #selector(checkUpdatesClicked))
+        checkUpdateBtn.bezelStyle = .rounded
+        let versionLabel = makeLabel(String(format: L("Version %@"), AppUpdater.currentVersion))
+        let updateRow = NSStackView()
+        updateRow.orientation = .horizontal
+        updateRow.spacing = Self.controlSpacing
+        updateRow.alignment = .centerY
+        updateRow.addArrangedSubview(versionLabel)
+        updateRow.addArrangedSubview(checkUpdateBtn)
+
+        addSection(title: L("About"), rows: [
+            updateRow
         ])
 
         addRestoreButton(action: #selector(restoreDefaults))
@@ -256,6 +272,10 @@ final class GeneralSettingsView: SettingsFormView {
         order.swapAt(i, i + 1)
         Settings.shared.componentOrder = order
         rebuildOrderUI()
+    }
+
+    @objc private func checkUpdatesClicked() {
+        AppUpdater.shared.checkForUpdates(interactive: true)
     }
 
     @objc private func restoreDefaults() {

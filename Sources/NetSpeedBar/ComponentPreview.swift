@@ -98,6 +98,22 @@ enum PreviewSamples {
         isCJK: false
     )
 
+    // MARK: - Now Playing
+
+    static let nowPlaying = NowPlayingSample(
+        timestamp: CFAbsoluteTimeGetCurrent(),
+        title: "Shape of You",
+        artist: "Ed Sheeran",
+        album: "÷ (Divide)",
+        artwork: nil,
+        duration: 234,
+        elapsed: 71,
+        rate: 1.0,
+        isPlaying: true,
+        appPID: 0,
+        appDisplayName: "Music"
+    )
+
     // MARK: - Clock
 
     static func clockText() -> String {
@@ -168,6 +184,11 @@ enum ComponentPreview {
             guard s.showIME else { return nil }
             let ctx = ComponentRenderer.IMEContext(sample: PreviewSamples.ime, systemIcon: IMEMonitor.currentIconImage())
             return ComponentRenderer.renderIME(ctx: ctx, menuBarHeight: h)
+
+        case "nowPlaying":
+            guard s.showNowPlaying else { return nil }
+            let ctx = ComponentRenderer.NowPlayingContext(sample: PreviewSamples.nowPlaying)
+            return ComponentRenderer.renderNowPlaying(ctx: ctx, menuBarHeight: h).image
 
         default:
             return nil
