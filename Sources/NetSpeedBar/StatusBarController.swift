@@ -988,7 +988,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 if item.isVisible != visible { item.isVisible = visible }
                 if visible {
                     let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
-                    let locked = lockedImage(id: "nowPlaying", image: npImage, menuBarHeight: menuBarHeight)
+                    let locked = lockNowPlayingImage(npImage, menuBarHeight: menuBarHeight)
                     locked.isTemplate = isTemplate
                     item.button?.image = locked
                     item.button?.title = ""
@@ -1010,6 +1010,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     // MARK: - Combined Rendering (order-driven)
+
+    /// 正在播放组件：无封面且选择「不占位」时不锁定历史宽度，
+    /// 否则封面缺失时仍会残留一个封面槽的空隙。
+    private func lockNowPlayingImage(_ image: NSImage, menuBarHeight: CGFloat) -> NSImage {
+        let s = Settings.shared
+        if s.nowPlayingShowArtwork && s.nowPlayingArtworkFallback == .collapse {
+            return image
+        }
+        return lockedImage(id: "nowPlaying", image: image, menuBarHeight: menuBarHeight)
+    }
 
     /// 把组件图像锁定到历史最大宽度，防止数字宽度变化导致菜单栏抽动。
     /// align: .right（默认，数字类右对齐）或 .center（图标类居中）
@@ -1098,7 +1108,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 guard nowPlayingVisible else { continue }
                 let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
                 if !isTemplate { allTemplate = false }
-                let npLocked = lockedImage(id: "nowPlaying", image: npImage, menuBarHeight: menuBarHeight)
+                let npLocked = lockNowPlayingImage(npImage, menuBarHeight: menuBarHeight)
                 segments.append(RenderSegment(id: id, image: npLocked, width: npLocked.size.width))
             default:
                 break

@@ -54,6 +54,12 @@ enum NowPlayingOverflow: Int, CaseIterable {
     case scroll = 1
 }
 
+/// 无封面时封面槽的处理：显示默认图 / 收起该位置
+enum NowPlayingArtworkFallback: Int, CaseIterable {
+    case placeholder = 0  // 显示默认封面图
+    case collapse = 1     // 不占位置
+}
+
 enum CPUDisplayMode: Int, CaseIterable {
     case coreGrid = 0
     case percentage = 1
@@ -288,6 +294,7 @@ final class Settings {
             "nowPlayingFontName": "",
             "nowPlayingFontSize": 9.0,
             "nowPlayingShowArtwork": true,
+            "nowPlayingArtworkFallback": NowPlayingArtworkFallback.placeholder.rawValue,
             "nowPlayingShowProgress": true,
             "nowPlayingTextWidth": 84.0,
             "nowPlayingTextAlign": NowPlayingTextAlign.left.rawValue,
@@ -929,6 +936,11 @@ final class Settings {
         get { defaults.bool(forKey: "nowPlayingShowArtwork") }
         set { defaults.set(newValue, forKey: "nowPlayingShowArtwork"); postChange() }
     }
+    /// 无封面时：显示默认图 / 收起封面位置
+    var nowPlayingArtworkFallback: NowPlayingArtworkFallback {
+        get { NowPlayingArtworkFallback(rawValue: defaults.integer(forKey: "nowPlayingArtworkFallback")) ?? .placeholder }
+        set { defaults.set(newValue.rawValue, forKey: "nowPlayingArtworkFallback"); postChange() }
+    }
     /// 在菜单栏显示播放进度条
     var nowPlayingShowProgress: Bool {
         get { defaults.bool(forKey: "nowPlayingShowProgress") }
@@ -1162,7 +1174,7 @@ final class Settings {
     }
 
     func restoreNowPlayingDefaults() {
-        for key in ["showNowPlaying", "nowPlayingHideWhenIdle", "nowPlayingFontName", "nowPlayingFontSize", "nowPlayingShowArtwork", "nowPlayingShowProgress", "nowPlayingTextWidth", "nowPlayingTextAlign", "nowPlayingLeftTime", "nowPlayingRightTime", "nowPlayingProgressPos", "nowPlayingProgressLayout", "nowPlayingProgressColor", "nowPlayingProgressCustomColor", "nowPlayingOverflow"] {
+        for key in ["showNowPlaying", "nowPlayingHideWhenIdle", "nowPlayingFontName", "nowPlayingFontSize", "nowPlayingShowArtwork", "nowPlayingArtworkFallback", "nowPlayingShowProgress", "nowPlayingTextWidth", "nowPlayingTextAlign", "nowPlayingLeftTime", "nowPlayingRightTime", "nowPlayingProgressPos", "nowPlayingProgressLayout", "nowPlayingProgressColor", "nowPlayingProgressCustomColor", "nowPlayingOverflow"] {
             defaults.removeObject(forKey: key)
         }
         postChange()

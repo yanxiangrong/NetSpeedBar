@@ -1318,6 +1318,27 @@ enum ComponentRenderer {
         NSGraphicsContext.restoreGraphicsState()
     }
 
+    /// 无封面时的默认封面图：圆角底 + 音符
+    private static func drawNowPlayingPlaceholderArtwork(at origin: CGPoint, size: CGFloat, color: NSColor) {
+        let rect = NSRect(x: origin.x, y: origin.y, width: size, height: size)
+        let radius = max(3, size * 0.16)
+        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        color.withAlphaComponent(0.18).setFill()
+        path.fill()
+
+        let glyph = "♪"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: size * 0.62),
+            .foregroundColor: color,
+        ]
+        let glyphSize = (glyph as NSString).size(withAttributes: attrs)
+        (glyph as NSString).draw(
+            at: NSPoint(x: origin.x + (size - glyphSize.width) / 2,
+                        y: origin.y + (size - glyphSize.height) / 2),
+            withAttributes: attrs
+        )
+    }
+
     /// 渲染正在播放组件；返回图像与是否为模板图（含彩色封面时为 false）。
     static func renderNowPlaying(ctx: NowPlayingContext, menuBarHeight: CGFloat) -> (image: NSImage, isTemplate: Bool) {
         let settings = Settings.shared
@@ -1339,12 +1360,14 @@ enum ComponentRenderer {
 
         let title = sample.title
 
-        // 封面槽位按设置恒定预留（即使此刻没有封面图），保证组件总宽不随封面到达/缺失跳动
+        // 封面槽位：有封面时占位；无封面时按设置显示默认图或收起该位置
         let showProgress = settings.nowPlayingShowProgress
         let artSlotOn = settings.nowPlayingShowArtwork
-        let artSize: CGFloat = artSlotOn ? CGFloat(nowPlayingArtworkSize) : 0
-        let artGap: CGFloat = artSlotOn ? 3 : 0
         let hasArtwork = artSlotOn && sample.artwork != nil
+        let artFallback = settings.nowPlayingArtworkFallback
+        let showArtSlot = artSlotOn && (hasArtwork || artFallback == .placeholder)
+        let artSize: CGFloat = showArtSlot ? CGFloat(nowPlayingArtworkSize) : 0
+        let artGap: CGFloat = showArtSlot ? 3 : 0
 
         // 歌名/进度条区域为固定宽度，组件总宽 = 封面槽 + 固定宽度，不再随歌名长短变化
         let textRegionW = settings.nowPlayingTextWidth
@@ -1469,6 +1492,9 @@ enum ComponentRenderer {
             if hasArtwork, let art = sample.artwork {
                 let artY = (menuBarHeight - artSize) / 2
                 drawNowPlayingArtwork(at: NSPoint(x: 0, y: artY), size: artSize, image: art)
+            } else if showArtSlot {
+                let artY = (menuBarHeight - artSize) / 2
+                drawNowPlayingPlaceholderArtwork(at: NSPoint(x: 0, y: artY), size: artSize, color: textColor)
             }
 
             // 上栏：歌名（超长时滚动）

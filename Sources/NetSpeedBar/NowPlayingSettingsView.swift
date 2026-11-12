@@ -21,6 +21,8 @@ final class NowPlayingSettingsView: SettingsFormView {
     private var progressColorWell: NSColorWell!
     private var progressColorRow: NSStackView!
     private var overflowPopup: NSPopUpButton!
+    private var artworkFallbackPopup: NSPopUpButton!
+    private var artworkFallbackRow: NSStackView!
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -41,6 +43,14 @@ final class NowPlayingSettingsView: SettingsFormView {
 
         hideWhenIdleCheckbox = makeCheckbox(L("Hide when nothing is playing"), target: self, action: #selector(hideWhenIdleChanged))
         showArtworkCheckbox = makeCheckbox(L("Show album artwork"), target: self, action: #selector(showArtworkChanged))
+        let artworkFallback = makeOptionRow(
+            L("No Artwork:"),
+            items: [L("Default Image"), L("Hide Slot")],
+            target: self,
+            action: #selector(artworkFallbackChanged)
+        )
+        artworkFallbackPopup = artworkFallback.popup
+        artworkFallbackRow = artworkFallback.row
         showProgressCheckbox = makeCheckbox(L("Show progress bar"), target: self, action: #selector(showProgressChanged))
         let note = makeNote(L("Reads the system Now Playing status (Apple Music, Spotify, etc.). Play/pause, previous, and next controls are available in the menu."))
 
@@ -96,6 +106,7 @@ final class NowPlayingSettingsView: SettingsFormView {
         addSection(title: L("Content"), rows: [
             hideWhenIdleCheckbox,
             showArtworkCheckbox,
+            artworkFallbackRow,
             showProgressCheckbox,
             leftTime.row,
             rightTime.row,
@@ -139,6 +150,8 @@ final class NowPlayingSettingsView: SettingsFormView {
         showCheckbox.state = s.showNowPlaying ? .on : .off
         hideWhenIdleCheckbox.state = s.nowPlayingHideWhenIdle ? .on : .off
         showArtworkCheckbox.state = s.nowPlayingShowArtwork ? .on : .off
+        artworkFallbackPopup.selectItem(at: s.nowPlayingArtworkFallback.rawValue)
+        artworkFallbackRow.isHidden = !s.nowPlayingShowArtwork
         showProgressCheckbox.state = s.nowPlayingShowProgress ? .on : .off
 
         textWidthSlider.doubleValue = Double(s.nowPlayingTextWidth)
@@ -165,6 +178,7 @@ final class NowPlayingSettingsView: SettingsFormView {
     private func updateEnabled(on: Bool) {
         hideWhenIdleCheckbox.isEnabled = on
         showArtworkCheckbox.isEnabled = on
+        artworkFallbackPopup.isEnabled = on && Settings.shared.nowPlayingShowArtwork
         showProgressCheckbox.isEnabled = on
         leftTimePopup.isEnabled = on
         rightTimePopup.isEnabled = on
@@ -203,6 +217,13 @@ final class NowPlayingSettingsView: SettingsFormView {
 
     @objc private func showArtworkChanged() {
         Settings.shared.nowPlayingShowArtwork = showArtworkCheckbox.state == .on
+        artworkFallbackRow.isHidden = showArtworkCheckbox.state != .on
+        artworkFallbackPopup.isEnabled = showArtworkCheckbox.state == .on
+        updatePreview()
+    }
+
+    @objc private func artworkFallbackChanged() {
+        Settings.shared.nowPlayingArtworkFallback = NowPlayingArtworkFallback(rawValue: artworkFallbackPopup.indexOfSelectedItem) ?? .placeholder
         updatePreview()
     }
 
