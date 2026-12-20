@@ -107,23 +107,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var audioTapManager: AudioTapManager?
     private let audioRingBuffer = AudioRingBuffer(capacity: 16384)
     private let audioFFTAnalyzer = AudioFFTAnalyzer()
-    private var spectrumView: SpectrumView?
-    private var spectrumConfigured: Bool = false
     private var visualizerTimer: Timer?
     private var lastVisualizerValues: [Float] = []
-    private var lastAudioStyle: AudioVisualizerStyle?
-    private var lastAudioBands: Int?
-    private var lastAudioWidth: CGFloat?
-    private var lastAudioColorMode: AudioColorMode?
     private var lastAudioVisualizerVisible: Bool?
 
     // 组件宽度记忆：防止数字宽度变化导致菜单栏抽动，锁定为历史最大宽度
     private var lockedWidths: [String: CGFloat] = [:]
-
-    private var coreGridView: CoreGridView?
-    private var coreGridConfigured = false
-    private var lastCoreGridBlocks: [BlockLayout] = []
-    private var lastCoreGridIsGradient: Bool = false
 
     override init() {
         super.init()
@@ -153,7 +142,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         scrollTimer?.invalidate()
         stopVisualizerTimer()
         audioTapManager?.stop()
-        detachSpectrumView()
         proxyMonitor?.stop()
         volumeObserver?.stop()
         wifiEventMonitor?.stop()
@@ -866,9 +854,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         ComponentRenderer.renderNetwork(ctx: networkContext, menuBarHeight: menuBarHeight)
     }
 
-    /// coreGrid 模式由 CoreGridView 实时叠加，此处返回 nil。
     private func renderCPUImage(menuBarHeight: CGFloat) -> (NSImage, Bool)? {
-        guard Settings.shared.cpuDisplayMode != .coreGrid else { return nil }
+        if Settings.shared.cpuDisplayMode == .coreGrid {
+            let usages: [Double]
+            if displayPerCoreUsage.isEmpty {
+                let topo = CPUMonitor.topology
+                let count = max(1, topo.pCoreCount + topo.eCoreCount)
+                usages = Array(repeating: 0, count: count)
+            } else {
+                usages = displayPerCoreUsage
+            }
+            let ctx = ComponentRenderer.CPUContext(usage: displayCPUUsage, perCoreUsage: usages)
+            guard let img = ComponentRenderer.renderCoreGrid(ctx: ctx, menuBarHeight: menuBarHeight) else { return nil }
+            return (img, img.isTemplate)
+        }
         return (ComponentRenderer.renderCPU(ctx: cpuContext, menuBarHeight: menuBarHeight), true)
     }
 
@@ -897,6 +896,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         ComponentRenderer.renderIME(ctx: imeContext, menuBarHeight: menuBarHeight)
     }
 
+    private func renderAudioVisualizerImage(menuBarHeight: CGFloat) -> (NSImage, Bool) {
+        ComponentRenderer.renderAudioVisualizer(values: lastVisualizerValues, menuBarHeight: menuBarHeight)
+    }
+
     private func renderNowPlayingImage(menuBarHeight: CGFloat) -> (NSImage, Bool) {
         ComponentRenderer.renderNowPlaying(ctx: nowPlayingContext, menuBarHeight: menuBarHeight)
     }
@@ -907,8 +910,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let showCPU = settings.showCPU
         let menuBarHeight = NSStatusBar.system.thickness
 
-        let isCoreGrid = settings.cpuDisplayMode == .coreGrid
-
         if settings.separateComponents {
             if networkVisible {
                 let netImage = lockedImage(id: "network", image: renderNetworkImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
@@ -917,21 +918,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 networkStatusItem?.button?.title = ""
             }
 
-            if showCPU {
-                if isCoreGrid {
-                    let (_, gridWidth, _) = ComponentRenderer.coreGridLayout(coreCount: displayPerCoreUsage.count, menuBarHeight: menuBarHeight)
-                    let placeholder = NSImage(size: NSSize(width: ceil(gridWidth), height: menuBarHeight), flipped: false) { _ in true }
-                    placeholder.isTemplate = true
-                    cpuStatusItem?.button?.image = placeholder
-                    cpuStatusItem?.button?.title = ""
-                    updateCoreGridView(animated: true)
-                } else if let (cpuImg, isTemplate) = renderCPUImage(menuBarHeight: menuBarHeight) {
-                    detachCoreGridView()
-                    let cpuImage = lockedImage(id: "cpu", image: cpuImg, menuBarHeight: menuBarHeight)
-                    cpuImage.isTemplate = isTemplate
-                    cpuStatusItem?.button?.image = cpuImage
-                    cpuStatusItem?.button?.title = ""
-                }
+            if showCPU, let (cpuImg, isTemplate) = renderCPUImage(menuBarHeight: menuBarHeight) {
+                let cpuImage = lockedImage(id: "cpu", image: cpuImg, menuBarHeight: menuBarHeight)
+                cpuImage.isTemplate = isTemplate
+                cpuStatusItem?.button?.image = cpuImage
+                cpuStatusItem?.button?.title = ""
             }
 
             if powerVisible {
@@ -973,14 +964,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 item.button?.title = ""
             }
             if audioVisualizerVisible, let item = audioVisualizerStatusItem {
-                let w = SpectrumView.actualWidth(for: settings.audioVisualizerWidth, style: settings.audioVisualizerStyle, bandCount: settings.audioVisualizerBands)
-                let placeholder = NSImage(size: NSSize(width: ceil(w), height: menuBarHeight), flipped: false) { _ in true }
-                placeholder.isTemplate = true
-                item.button?.image = placeholder
+                let (img, isTemplate) = renderAudioVisualizerImage(menuBarHeight: menuBarHeight)
+                img.isTemplate = isTemplate
+                item.button?.image = img
                 item.button?.title = ""
-                updateSpectrumView(animated: false, xOffset: 0)
-            } else if settings.separateComponents {
-                detachSpectrumView()
             }
             if let item = nowPlayingStatusItem {
                 // 播放/空闲只切换可见性，不重建 status item（重建会让整条菜单栏闪没）
@@ -997,7 +984,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 }
             }
         } else {
-            renderCombined(menuBarHeight: menuBarHeight, showCPU: showCPU, isCoreGrid: isCoreGrid)
+            renderCombined(menuBarHeight: menuBarHeight, showCPU: showCPU)
         }
 
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
@@ -1044,17 +1031,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private struct RenderSegment {
         let id: String
-        let image: NSImage?   // nil => coreGrid live overlay
+        let image: NSImage
         let width: CGFloat
     }
 
-    private func renderCombined(menuBarHeight: CGFloat, showCPU: Bool, isCoreGrid: Bool) {
+    private func renderCombined(menuBarHeight: CGFloat, showCPU: Bool) {
         let settings = Settings.shared
         let sectionGap: CGFloat = settings.sectionGap
 
         var segments: [RenderSegment] = []
-        var hasCoreGrid = false
-        var hasAudioVisualizer = false
         var allTemplate = true
 
         for id in settings.componentOrder {
@@ -1065,11 +1050,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 segments.append(RenderSegment(id: id, image: netImage, width: netImage.size.width))
             case "cpu":
                 guard showCPU else { continue }
-                if isCoreGrid {
-                    let (_, gridWidth, _) = ComponentRenderer.coreGridLayout(coreCount: displayPerCoreUsage.count, menuBarHeight: menuBarHeight)
-                    segments.append(RenderSegment(id: id, image: nil, width: ceil(gridWidth)))
-                    hasCoreGrid = true
-                } else if let (cpuImg, _) = renderCPUImage(menuBarHeight: menuBarHeight) {
+                if let (cpuImg, isTemplate) = renderCPUImage(menuBarHeight: menuBarHeight) {
+                    if !isTemplate { allTemplate = false }
                     let cpuImage = lockedImage(id: "cpu", image: cpuImg, menuBarHeight: menuBarHeight)
                     segments.append(RenderSegment(id: id, image: cpuImage, width: cpuImage.size.width))
                 }
@@ -1101,9 +1083,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 segments.append(RenderSegment(id: id, image: img, width: img.size.width))
             case "audioVisualizer":
                 guard audioVisualizerVisible else { continue }
-                let width = SpectrumView.actualWidth(for: settings.audioVisualizerWidth, style: settings.audioVisualizerStyle, bandCount: settings.audioVisualizerBands)
-                segments.append(RenderSegment(id: id, image: nil, width: ceil(width)))
-                hasAudioVisualizer = true
+                let (img, isTemplate) = renderAudioVisualizerImage(menuBarHeight: menuBarHeight)
+                if !isTemplate { allTemplate = false }
+                segments.append(RenderSegment(id: id, image: img, width: img.size.width))
             case "nowPlaying":
                 guard nowPlayingVisible else { continue }
                 let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
@@ -1113,13 +1095,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             default:
                 break
             }
-        }
-
-        if !hasCoreGrid {
-            detachCoreGridView()
-        }
-        if !hasAudioVisualizer {
-            detachSpectrumView()
         }
 
         guard !segments.isEmpty else { return }
@@ -1138,80 +1113,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         let combined = NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
             for (i, seg) in segments.enumerated() {
-                if let image = seg.image {
-                    image.draw(at: NSPoint(x: offsets[i], y: 0), from: .zero, operation: .sourceOver, fraction: 1.0)
-                }
+                seg.image.draw(at: NSPoint(x: offsets[i], y: 0), from: .zero, operation: .sourceOver, fraction: 1.0)
             }
             return true
         }
         combined.isTemplate = allTemplate
         mainStatusItem?.button?.image = combined
         mainStatusItem?.button?.title = ""
-
-        if hasCoreGrid, let idx = segments.firstIndex(where: { $0.id == "cpu" && $0.image == nil }) {
-            updateCoreGridView(animated: true, xOffset: offsets[idx])
-        }
-        if hasAudioVisualizer, let idx = segments.firstIndex(where: { $0.id == "audioVisualizer" }) {
-            updateSpectrumView(animated: false, xOffset: offsets[idx])
-        }
-    }
-
-
-
-    private func updateCoreGridView(animated: Bool, xOffset: CGFloat = 0) {
-        let settings = Settings.shared
-        let usages = displayPerCoreUsage
-        let menuBarHeight = NSStatusBar.system.thickness
-        guard !usages.isEmpty else { return }
-
-        let (blocks, gridWidth, isGradient) = ComponentRenderer.coreGridLayout(coreCount: usages.count, menuBarHeight: menuBarHeight)
-
-        let targetButton: NSButton?
-        if settings.separateComponents {
-            targetButton = cpuStatusItem?.button
-        } else {
-            targetButton = mainStatusItem?.button
-        }
-        guard let button = targetButton else { return }
-
-        if coreGridView == nil {
-            let v = CoreGridView(frame: .zero)
-            coreGridView = v
-            coreGridConfigured = false
-        }
-        let view = coreGridView!
-
-        if view.superview !== button {
-            view.removeFromSuperview()
-            button.addSubview(view)
-            coreGridConfigured = false
-        }
-
-        // Align to the actual image rect inside the button (accounts for button insets)
-        let imageRect = button.cell?.imageRect(forBounds: button.bounds) ?? button.bounds
-        let viewFrame = CGRect(x: imageRect.minX + xOffset, y: 0, width: ceil(gridWidth), height: menuBarHeight)
-        if view.frame != viewFrame {
-            view.frame = viewFrame
-            coreGridConfigured = false
-        }
-
-        let needsReconfigure = !coreGridConfigured
-            || lastCoreGridBlocks.count != blocks.count
-            || lastCoreGridIsGradient != isGradient
-
-        if needsReconfigure {
-            view.configure(coreCount: usages.count, blocks: blocks, menuBarHeight: menuBarHeight, isGradient: isGradient)
-            lastCoreGridBlocks = blocks
-            lastCoreGridIsGradient = isGradient
-            coreGridConfigured = true
-        }
-
-        view.update(usages: usages, blocks: blocks, isGradient: isGradient, animated: animated)
-    }
-
-    private func detachCoreGridView() {
-        coreGridView?.removeFromSuperview()
-        coreGridConfigured = false
     }
 
     // MARK: - Settings
@@ -1288,11 +1196,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         lastShowNowPlaying = settings.showNowPlaying
 
         if needsRebuild {
-            detachSpectrumView()
-            detachCoreGridView()
             rebuildStatusItems()
-            coreGridConfigured = false
-            spectrumConfigured = false
         }
 
         // 重算基础采样周期：闪烁开启时细粒度，关闭时与组件刷新同步。
@@ -1322,14 +1226,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                     previousPerCoreSnapshot = CPUMonitor.perCoreSnapshot()
                 }
             } else {
-                detachCoreGridView()
                 if previousCPUSnapshot == nil {
                     previousCPUSnapshot = CPUMonitor.snapshot()
                 }
             }
-            coreGridConfigured = false
         } else {
-            detachCoreGridView()
             previousCPUSnapshot = nil
             accCPUSnapshots.removeAll()
             displayCPUUsage = 0
@@ -2026,81 +1927,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    // MARK: - Audio Visualizer View Management
-
-    private func updateSpectrumView(animated: Bool, xOffset: CGFloat = 0) {
-        let settings = Settings.shared
-        guard audioVisualizerVisible else {
-            detachSpectrumView()
-            return
-        }
-
-        let targetButton: NSButton?
-        if settings.separateComponents {
-            targetButton = audioVisualizerStatusItem?.button
-        } else {
-            targetButton = mainStatusItem?.button
-        }
-        guard let button = targetButton else { return }
-
-        if spectrumView == nil {
-            let v = SpectrumView(frame: .zero)
-            spectrumView = v
-            spectrumConfigured = false
-        }
-        let view = spectrumView!
-
-        if view.superview !== button {
-            view.removeFromSuperview()
-            button.addSubview(view)
-            spectrumConfigured = false
-        }
-
-        let menuBarHeight = NSStatusBar.system.thickness
-        let width = SpectrumView.actualWidth(for: settings.audioVisualizerWidth, style: settings.audioVisualizerStyle, bandCount: settings.audioVisualizerBands)
-        let imageRect = button.cell?.imageRect(forBounds: button.bounds) ?? button.bounds
-        let viewFrame = CGRect(x: imageRect.minX + xOffset, y: 0, width: ceil(width), height: menuBarHeight)
-        if view.frame != viewFrame {
-            view.frame = viewFrame
-            spectrumConfigured = false
-        }
-
-        let needsReconfig = !spectrumConfigured
-            || lastAudioStyle != settings.audioVisualizerStyle
-            || lastAudioColorMode != settings.audioVisualizerColorMode
-            || lastAudioBands != settings.audioVisualizerBands
-            || lastAudioWidth != width
-
-        if needsReconfig {
-            view.configure(
-                width: width,
-                height: menuBarHeight,
-                style: settings.audioVisualizerStyle,
-                colorMode: settings.audioVisualizerColorMode,
-                bandCount: settings.audioVisualizerBands
-            )
-            lastAudioStyle = settings.audioVisualizerStyle
-            lastAudioColorMode = settings.audioVisualizerColorMode
-            lastAudioBands = settings.audioVisualizerBands
-            lastAudioWidth = width
-            spectrumConfigured = true
-        }
-
-        if !lastVisualizerValues.isEmpty {
-            view.update(values: lastVisualizerValues, animated: animated)
-        }
-    }
-
-    private func detachSpectrumView() {
-        spectrumView?.removeFromSuperview()
-        spectrumConfigured = false
-    }
+    // MARK: - Audio Visualizer
 
     private func setupAudioVisualizerIfNeeded() {
         guard audioVisualizerVisible else {
             stopVisualizerTimer()
             audioTapManager?.stop()
-            detachSpectrumView()
             return
         }
 
@@ -2149,7 +1981,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             autoGain: settings.audioVisualizerAutoGain
         )
         lastVisualizerValues = values
-        spectrumView?.update(values: values, animated: false)
+
+        if settings.separateComponents {
+            let menuBarHeight = NSStatusBar.system.thickness
+            let (img, isTemplate) = renderAudioVisualizerImage(menuBarHeight: menuBarHeight)
+            img.isTemplate = isTemplate
+            audioVisualizerStatusItem?.button?.image = img
+        } else {
+            renderStatusBar()
+        }
     }
 
     // MARK: - Audio Visualizer Menu

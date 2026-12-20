@@ -320,10 +320,10 @@ enum ComponentRenderer {
         return (result, gridWidth, settings.coreColorStyle == .gradient)
     }
 
-    /// 核心网格静态渲染，供设置页预览使用。
+    /// 核心网格静态渲染（设置页预览与菜单栏共用）。
     ///
-    /// 用 `coreGridLayout` 算出的同一套方块布局，配合样例每核负载一次性绘制；
-    /// 渐变/填充两种样式与 CoreGridView 保持一致。
+    /// 用 `coreGridLayout` 算出的同一套方块布局，配合每核负载一次性绘制；
+    /// 单色填充模式设为 `isTemplate = true` 以随系统在非活动屏幕变暗，渐变色模式保留彩色（`isTemplate = false`）。
     static func renderCoreGrid(ctx: CPUContext, menuBarHeight: CGFloat) -> NSImage? {
         let coreCount = ctx.perCoreUsage.count
         guard coreCount > 0 else { return nil }
@@ -332,7 +332,7 @@ enum ComponentRenderer {
         let width = ceil(gridWidth)
         let usages = ctx.perCoreUsage
 
-        return NSImage(size: NSSize(width: width, height: menuBarHeight), flipped: false) { _ in
+        let img = NSImage(size: NSSize(width: width, height: menuBarHeight), flipped: false) { _ in
             for (i, block) in blocks.enumerated() {
                 let usage = min(max(usages[i], 0), 100) / 100.0
                 let rect = block.rect
@@ -358,6 +358,8 @@ enum ComponentRenderer {
             }
             return true
         }
+        img.isTemplate = !isGradient
+        return img
     }
 
     // MARK: - Power
@@ -541,11 +543,11 @@ enum ComponentRenderer {
         if fillW > 0.5 {
             fill.setFill()
             if slant > 0 {
-                // 斜切填充：右边缘倾斜，倾斜量随填充宽度线性缩放，且不越过外框内边缘
+                // 斜切填充：右边缘保持固定倾斜量，仅在接近满电时裁剪以防越过外框内边缘
                 let x0 = barRect.minX + inset
                 let yb = barRect.minY + inset
                 let yt = barRect.maxY - inset
-                let localSlant = min(slant, fillMaxW - fillW) * pct
+                let localSlant = min(slant, fillMaxW - fillW)
                 let p = NSBezierPath()
                 p.move(to: NSPoint(x: x0, y: yb))
                 p.line(to: NSPoint(x: x0 + fillW, y: yb))
@@ -755,41 +757,57 @@ enum ComponentRenderer {
 
     // MARK: - Wi-Fi
 
-    /// 绘制 Wi-Fi 扇形信号图标（0...4 格），template 风格
-    private static func drawWiFiGlyph(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, color: NSColor) {
+    /// 绘制 Wi-Fi 扇形信号图标（0...4 格），template 风格。
+    /// - 关机（!poweredOn）：全灰显 + 斜杠
+    /// - 已开机未连接（poweredOn && !connected）：全灰显、无点亮格（避免误显为一格信号）
+    /// - 已连接：按 bars（0...4）点亮对应格数
+    private static func drawWiFiGlyph(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, connected: Bool, color: NSColor) {
         switch Settings.shared.wifiIconStyle {
         case .filledFan:
-            drawWiFiFilledFan(at: origin, size: size, bars: bars, poweredOn: poweredOn, color: color)
-            return
+            drawWiFiFilledFan(at: origin, size: size, bars: bars, poweredOn: poweredOn, connected: connected, color: color)
         case .cornerDot:
-            drawWiFiCornerDot(at: origin, size: size, bars: bars, poweredOn: poweredOn, color: color)
-            return
+            drawWiFiCornerDot(at: origin, size: size, bars: bars, poweredOn: poweredOn, connected: connected, color: color)
         case .arcs:
-            break
+            let arcCount = 3
+            let center = NSPoint(x: origin.x + size / 2, y: origin.y + size * 0.16)
+            let dotRadius = max(1.0, size * 0.09)
+
+            // 中心点：仅已连接且 bars >= 1 时点亮，未连接或关机时与外圈同灰显
+            let dotLit = poweredOn && connected && bars >= 1
+            (dotLit ? color : color.withAlphaComponent(0.28)).setFill()
+            NSBezierPath(ovalIn: NSRect(x: center.x - dotRadius, y: center.y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)).fill()
+
+            // 三段圆弧，bars>=2/3/4 对应点亮外圈
+            for i in 0..<arcCount {
+                let radius = size * (0.28 + 0.22 * CGFloat(i))
+                let path = NSBezierPath()
+                path.appendArc(withCenter: center, radius: radius, startAngle: 45, endAngle: 135)
+                path.lineWidth = max(1.0, size * 0.08)
+                // 点亮阈值：i=0→bars>=2, i=1→bars>=3, i=2→bars>=4
+                let lit = poweredOn && connected && bars >= (i + 2)
+                (lit ? color : color.withAlphaComponent(0.28)).setStroke()
+                path.stroke()
+            }
         }
-        let arcCount = 3
-        let center = NSPoint(x: origin.x + size / 2, y: origin.y + size * 0.16)
-        let dotRadius = max(1.0, size * 0.09)
 
-        // 中心点：关机时淡显，与文字 off 一致
-        (poweredOn ? color : color.withAlphaComponent(0.28)).setFill()
-        NSBezierPath(ovalIn: NSRect(x: center.x - dotRadius, y: center.y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)).fill()
-
-        // 三段圆弧，bars>=2/3/4 对应点亮外圈
-        for i in 0..<arcCount {
-            let radius = size * (0.28 + 0.22 * CGFloat(i))
-            let path = NSBezierPath()
-            path.appendArc(withCenter: center, radius: radius, startAngle: 45, endAngle: 135)
-            path.lineWidth = max(1.0, size * 0.08)
-            // 点亮阈值：i=0→bars>=2, i=1→bars>=3, i=2→bars>=4
-            let lit = poweredOn && bars >= (i + 2)
-            (lit ? color : color.withAlphaComponent(0.28)).setStroke()
-            path.stroke()
+        if !poweredOn {
+            drawWiFiSlash(at: origin, size: size, color: color)
         }
     }
 
+    /// Wi-Fi 关闭时的斜杠标识，用于区分「已关闭」与「已开启但未连接」
+    private static func drawWiFiSlash(at origin: CGPoint, size: CGFloat, color: NSColor) {
+        let slash = NSBezierPath()
+        slash.move(to: NSPoint(x: origin.x + size * 0.14, y: origin.y + size * 0.86))
+        slash.line(to: NSPoint(x: origin.x + size * 0.86, y: origin.y + size * 0.14))
+        slash.lineWidth = max(1.1, size * 0.09)
+        slash.lineCapStyle = .round
+        color.withAlphaComponent(0.8).setStroke()
+        slash.stroke()
+    }
+
     /// 实心扇形 Wi-Fi 图标（系统/WP 风格）：整块填充的扇形，按信号强弱决定填充部分
-    private static func drawWiFiFilledFan(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, color: NSColor) {
+    private static func drawWiFiFilledFan(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, connected: Bool, color: NSColor) {
         // 扇形顶点在底部中心，向上张开
         let apex = NSPoint(x: origin.x + size / 2, y: origin.y + size * 0.12)
         let outerR = size * 0.82
@@ -805,10 +823,10 @@ enum ComponentRenderer {
         }
 
         // 底色（未点亮）整块淡显
-        (poweredOn ? color.withAlphaComponent(0.28) : color.withAlphaComponent(0.18)).setFill()
+        (poweredOn ? color.withAlphaComponent(0.28) : color.withAlphaComponent(0.20)).setFill()
         wedge(radius: outerR).fill()
 
-        guard poweredOn && bars > 0 else { return }
+        guard poweredOn && connected && bars > 0 else { return }
         // 点亮：按格数比例填充内部扇形（bars 0...4）
         let ratio = CGFloat(min(max(bars, 0), 4)) / 4.0
         color.setFill()
@@ -816,7 +834,7 @@ enum ComponentRenderer {
     }
 
     /// Windows 风格 Wi-Fi 图标：圆点在左下角，扇形圆弧向右上方展开（完整 90°，含描边不超出 size 方框）
-    private static func drawWiFiCornerDot(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, color: NSColor) {
+    private static func drawWiFiCornerDot(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, connected: Bool, color: NSColor) {
         let lineWidth = max(1.0, size * 0.08)
         // 顶点（圆弧圆心）锚定在真实左下角，仅留半个描边宽的余量，避免圆点被画布边界裁切
         let inset = lineWidth / 2
@@ -824,9 +842,10 @@ enum ComponentRenderer {
         // 外弧半径最大化：最外圈描边外缘恰好落在方框右/上内边缘，消除右侧空白
         let outerR = size - lineWidth
 
-        // 左下角实心 1/4 圆（与弧形同心，0°→90°）；关机时同样淡显，与文字 off 一致
+        // 左下角实心 1/4 圆（与弧形同心，0°→90°）；仅已连接且 bars >= 1 时点亮
         let dotRadius = max(1.5, outerR * 0.2)
-        (poweredOn ? color : color.withAlphaComponent(0.28)).setFill()
+        let dotLit = poweredOn && connected && bars >= 1
+        (dotLit ? color : color.withAlphaComponent(0.28)).setFill()
         let dot = NSBezierPath()
         dot.move(to: apex)
         dot.appendArc(withCenter: apex, radius: dotRadius, startAngle: 0, endAngle: 90)
@@ -840,7 +859,7 @@ enum ComponentRenderer {
             let path = NSBezierPath()
             path.appendArc(withCenter: apex, radius: radius, startAngle: 0, endAngle: 90)
             path.lineWidth = lineWidth
-            let lit = poweredOn && bars >= (i + 2)
+            let lit = poweredOn && connected && bars >= (i + 2)
             (lit ? color : color.withAlphaComponent(0.28)).setStroke()
             path.stroke()
         }
@@ -904,7 +923,7 @@ enum ComponentRenderer {
             let contentH = iconSize + valHeight
             let topPadding = (menuBarHeight - contentH) / 2
             return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
-                drawWiFiGlyph(at: NSPoint(x: (width - iconSize) / 2, y: topPadding + valHeight), size: iconSize, bars: bars, poweredOn: poweredOn, color: color)
+                drawWiFiGlyph(at: NSPoint(x: (width - iconSize) / 2, y: topPadding + valHeight), size: iconSize, bars: bars, poweredOn: poweredOn, connected: connected, color: color)
                 drawValue(atX: (width - valWidth) / 2, y: topPadding)
                 return true
             }
@@ -924,7 +943,7 @@ enum ComponentRenderer {
                 : (menuBarHeight - iconSize) / 2
             return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
                 if showIcon {
-                    drawWiFiGlyph(at: NSPoint(x: 0, y: iconY), size: iconSize, bars: bars, poweredOn: poweredOn, color: color)
+                    drawWiFiGlyph(at: NSPoint(x: 0, y: iconY), size: iconSize, bars: bars, poweredOn: poweredOn, connected: connected, color: color)
                 }
                 drawValue(atX: iconW + gap, y: yOffset)
                 return true
@@ -1339,7 +1358,7 @@ enum ComponentRenderer {
         )
     }
 
-    /// 渲染正在播放组件；返回图像与是否为模板图（含彩色封面时为 false）。
+    /// 渲染正在播放组件；返回图像与是否为模板图（含彩色封面或自定义进度条颜色时为 false）。
     static func renderNowPlaying(ctx: NowPlayingContext, menuBarHeight: CGFloat) -> (image: NSImage, isTemplate: Bool) {
         let settings = Settings.shared
         let font = settings.resolvedNowPlayingFont
@@ -1530,6 +1549,98 @@ enum ComponentRenderer {
         }
 
         let isTemplate = !hasArtwork && !forceColor
+        img.isTemplate = isTemplate
+        return (img, isTemplate)
+    }
+
+    // MARK: - Audio Visualizer
+
+    private static func audioVisualizerColor(mode: AudioColorMode, bandIndex: Int, totalBands: Int) -> NSColor {
+        switch mode {
+        case .system:
+            return .controlTextColor
+        case .accent:
+            return .controlAccentColor
+        case .gradient:
+            let progress = CGFloat(bandIndex) / CGFloat(max(1, totalBands - 1))
+            let hue = (0.55 - progress * 0.55).truncatingRemainder(dividingBy: 1.0)
+            let positiveHue = hue < 0 ? (hue + 1.0) : hue
+            return NSColor(hue: positiveHue, saturation: 0.9, brightness: 0.95, alpha: 1.0)
+        }
+    }
+
+    /// 音频频谱静态/逐帧渲染：系统单色模式输出模板图（支持非活动屏幕变暗），彩色/强调色模式保留彩色。
+    static func renderAudioVisualizer(values: [Float], menuBarHeight: CGFloat) -> (image: NSImage, isTemplate: Bool) {
+        let settings = Settings.shared
+        let style = settings.audioVisualizerStyle
+        let colorMode = settings.audioVisualizerColorMode
+        let bandCount = settings.audioVisualizerBands
+        let totalWidth = SpectrumView.actualWidth(for: settings.audioVisualizerWidth, style: style, bandCount: bandCount)
+        let verticalPadding = SpectrumView.verticalPadding
+        let maxHeight = max(4.0, menuBarHeight - verticalPadding * 2)
+        let isTemplate = (colorMode == .system || (style == .waveform && colorMode == .gradient))
+
+        let img = NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+            switch style {
+            case .spectrum, .mirror, .minimal:
+                let effectiveBands = (style == .minimal) ? min(8, bandCount) : bandCount
+                guard effectiveBands > 0 else { return true }
+                let spacing: CGFloat = (style == .minimal) ? 2.5 : 1.5
+                let totalSpacing = CGFloat(effectiveBands - 1) * spacing
+                let rawBarW = max(1.5, (totalWidth - totalSpacing) / CGFloat(effectiveBands))
+                let barW = max(1.5, (rawBarW * 2).rounded() / 2.0)
+                let radius: CGFloat = (barW >= 3.0) ? 1.0 : 0.5
+                let minH: CGFloat = (style == .minimal) ? 1.5 : 1.0
+                let step = (style == .minimal && !values.isEmpty) ? max(1, values.count / effectiveBands) : 1
+
+                for i in 0..<effectiveBands {
+                    let rawV: Float
+                    if values.isEmpty {
+                        rawV = 0
+                    } else if style == .minimal {
+                        rawV = values[min(values.count - 1, i * step)]
+                    } else {
+                        rawV = i < values.count ? values[i] : 0
+                    }
+                    let v = min(1.0, max(0.0, CGFloat(rawV)))
+                    let h = max(minH, v * maxHeight)
+                    let x = CGFloat(i) * (barW + spacing)
+                    let y: CGFloat = (style == .mirror) ? (menuBarHeight - h) / 2.0 : verticalPadding
+                    audioVisualizerColor(mode: colorMode, bandIndex: i, totalBands: effectiveBands).setFill()
+                    NSBezierPath(roundedRect: NSRect(x: x, y: y, width: barW, height: h),
+                                 xRadius: radius, yRadius: radius).fill()
+                }
+
+            case .waveform:
+                let path = NSBezierPath()
+                path.lineWidth = 1.5
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                let centerY = menuBarHeight / 2.0
+                let count = min(values.count, 24)
+                if count > 1 {
+                    let stepX = totalWidth / CGFloat(count - 1)
+                    for i in 0..<count {
+                        let x = CGFloat(i) * stepX
+                        let v = min(1.0, max(0.0, CGFloat(values[i])))
+                        let sign: CGFloat = (i % 2 == 0) ? 1.0 : -1.0
+                        let y = centerY + sign * (v * (maxHeight / 2.0) * 0.9)
+                        if i == 0 {
+                            path.move(to: NSPoint(x: x, y: y))
+                        } else {
+                            path.line(to: NSPoint(x: x, y: y))
+                        }
+                    }
+                } else {
+                    path.move(to: NSPoint(x: 0, y: centerY))
+                    path.line(to: NSPoint(x: totalWidth, y: centerY))
+                }
+                let strokeColor: NSColor = (colorMode == .accent) ? .controlAccentColor : .controlTextColor
+                strokeColor.setStroke()
+                path.stroke()
+            }
+            return true
+        }
         img.isTemplate = isTemplate
         return (img, isTemplate)
     }
