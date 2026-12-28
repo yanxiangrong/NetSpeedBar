@@ -2,8 +2,8 @@ import AppKit
 
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
-    /// 内容宽度。统一区块 + 预览框后比旧版宽一些
-    static let contentWidth: CGFloat = 620
+    /// 内容宽度。留足 11 个工具栏标签（含英文）完整平铺，避免溢出折叠按钮
+    static let contentWidth: CGFloat = 720
 
     private static var instance: SettingsWindowController?
 
@@ -28,8 +28,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         let controller = SettingsWindowController()
         instance = controller
-        controller.window?.makeKeyAndOrderFront(nil)
         NSApp.setActivationPolicy(.regular)
+        controller.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 

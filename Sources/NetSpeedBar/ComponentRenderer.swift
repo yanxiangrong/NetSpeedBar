@@ -104,6 +104,38 @@ enum ComponentRenderer {
         var downSpeed: Double
         /// 已应用闪烁后的上下行符号
         var symbols: (up: String, down: String)
+        /// 菜单栏实时闪烁模式下置为 true：预留符号槽位宽度但不绘制符号，交由 NetworkBlinkOverlayView 叠加
+        var omitSymbols: Bool = false
+    }
+
+    /// 网速闪烁符号槽位的共享布局度量（renderNetwork 与 NetworkBlinkOverlayView 共用）
+    struct NetworkSymbolSlotMetrics {
+        let totalWidth: CGFloat
+        let upRect: CGRect
+        let downRect: CGRect
+        let upInactive: String
+        let upActive: String
+        let downInactive: String
+        let downActive: String
+        let font: NSFont
+        let rightAlign: Bool
+    }
+
+    /// 计算当前样式下闪烁符号的「静止 / 高亮」字形对（与 StatusBarController.resolveSymbols 保持一致）
+    static func networkBlinkSymbolPair() -> (upInactive: String, upActive: String, downInactive: String, downActive: String)? {
+        let settings = Settings.shared
+        guard settings.blinkActive, settings.symbolStyle != .none else { return nil }
+        let base = settings.resolvedSymbols
+        switch settings.symbolStyle {
+        case .hollowDot:
+            return ("○", "●", "○", "●")
+        case .solidDot:
+            return ("●", "○", "●", "○")
+        case .arrow, .custom:
+            return (base.up, " ", base.down, " ")
+        case .none:
+            return nil
+        }
     }
 
     /// CPU 组件的动态数据
@@ -121,6 +153,8 @@ enum ComponentRenderer {
         var charging: Bool
         var adapterConnected: Bool
         var lowPowerMode: Bool
+        /// 充电动效相位（0...5，无动画时为 0）
+        var chargingAnimPhase: Int = 0
     }
 
     /// Wi-Fi 组件的动态数据
@@ -150,8 +184,57 @@ enum ComponentRenderer {
     /// 正在播放组件的动态数据
     struct NowPlayingContext {
         var sample: NowPlayingSample?
+        /// 当前要显示的歌词（为空或 nil 时回退显示歌名）
+        var lyric: String? = nil
+        /// 当前歌词行进度（0...1）；非 nil 且开启卡拉 OK 模式时按进度从左到右擦除填充
+        var lyricProgress: Double? = nil
+        /// 当前文本切换的时间戳（提供时滚动会先停顿片刻再从头开始）
+        var scrollStartTime: CFAbsoluteTime? = nil
         /// 静态预览时固定滚动偏移为 0，避免截取到任意滚动中段
         var freezeScroll: Bool = false
+        /// 菜单栏实时模式下置为 true：跳过上栏歌名/歌词绘制，交由 NowPlayingMarqueeView (CALayer) 叠加
+        var omitTitle: Bool = false
+        /// 菜单栏实时模式下置为 true：跳过下栏时间与进度条绘制，交由 NowPlayingProgressView (CALayer) 叠加
+        var omitProgress: Bool = false
+    }
+
+    /// 正在播放组件下栏时间与进度条的共享布局度量（renderNowPlaying 与 NowPlayingProgressView 共用）
+    struct NowPlayingProgressMetrics {
+        let textX: CGFloat
+        let textRegionW: CGFloat
+        let showProgress: Bool
+        let barX: CGFloat
+        let barY: CGFloat
+        let barW: CGFloat
+        let progressH: CGFloat
+        let timeY: CGFloat
+        let timeFont: NSFont
+        let leftMode: NowPlayingTimeMode
+        let rightMode: NowPlayingTimeMode
+        let rightSlotX: CGFloat
+        let isAboveLayout: Bool
+        let barColorMode: NowPlayingProgressColor
+        let barCustomColorHex: String
+    }
+
+    /// 正在播放组件上栏歌名/歌词的共享布局度量（renderNowPlaying 与 NowPlayingMarqueeView 共用）
+    struct NowPlayingTitleMetrics {
+        let totalWidth: CGFloat
+        let textX: CGFloat
+        let textRegionW: CGFloat
+        let titleClipY: CGFloat
+        let titleClipH: CGFloat
+        let titleY: CGFloat          // 在整张菜单栏图像坐标系（非翻转）中的 y
+        let titleLocalY: CGFloat     // 在裁剪视图（titleClipY..+titleClipH）内的本地 y
+        let titleLocalX: CGFloat     // 非滚动模式在裁剪视图内的本地 x
+        let drawnTitle: String
+        let titleAttrs: [NSAttributedString.Key: Any]
+        let naturalTitleW: CGFloat
+        let visualTitleW: CGFloat
+        let titleScroll: Bool
+        let karaokeProgress: Double?
+        let scrollStartTime: CFAbsoluteTime?
+        let freezeScroll: Bool
     }
 
     // MARK: - Shared Text Layout
@@ -187,16 +270,18 @@ enum ComponentRenderer {
         return unitFont.descender - numFont.descender
     }
 
-    private static func drawSpeedLine(_ line: SpeedLine, at y: CGFloat, symColW: CGFloat, numColW: CGFloat, unitColW: CGFloat, baseX: CGFloat, attrs: [NSAttributedString.Key: Any], unitAttrs: [NSAttributedString.Key: Any]? = nil) {
+    private static func drawSpeedLine(_ line: SpeedLine, at y: CGFloat, symColW: CGFloat, numColW: CGFloat, unitColW: CGFloat, baseX: CGFloat, attrs: [NSAttributedString.Key: Any], unitAttrs: [NSAttributedString.Key: Any]? = nil, omitSymbol: Bool = false) {
         let symGap = componentGap
         let unitGap = Settings.shared.unitGap
         let uAttrs = unitAttrs ?? attrs
         let unitY = y + unitBaselineOffset(attrs: attrs, unitAttrs: unitAttrs)
         var x = baseX
 
-        if !line.symbol.isEmpty {
-            let symW = (line.symbol as NSString).size(withAttributes: attrs).width
-            (line.symbol as NSString).draw(at: NSPoint(x: x + (symColW - symW), y: y), withAttributes: attrs)
+        if symColW > 0 {
+            if !omitSymbol && !line.symbol.isEmpty {
+                let symW = (line.symbol as NSString).size(withAttributes: attrs).width
+                (line.symbol as NSString).draw(at: NSPoint(x: x + (symColW - symW), y: y), withAttributes: attrs)
+            }
             x += symColW + symGap
         }
 
@@ -208,10 +293,12 @@ enum ComponentRenderer {
         (line.unit as NSString).draw(at: NSPoint(x: x + (unitColW - unitW), y: unitY), withAttributes: uAttrs)
     }
 
-    private static func appendSpeedSegments(symbol: String, number: String, unit: String, attrs: [NSAttributedString.Key: Any], unitAttrs: [NSAttributedString.Key: Any], symGap: CGFloat, unitGap: CGFloat, into segments: inout [Segment]) {
-        if !symbol.isEmpty {
-            let symW = (symbol as NSString).size(withAttributes: attrs).width
-            segments.append(Segment(text: symbol, width: symW, attrs: attrs, yAdjust: 0))
+    private static func appendSpeedSegments(symbol: String, reservedSymbolWidth: CGFloat? = nil, number: String, unit: String, attrs: [NSAttributedString.Key: Any], unitAttrs: [NSAttributedString.Key: Any], symGap: CGFloat, unitGap: CGFloat, omitSymbol: Bool = false, into segments: inout [Segment]) -> CGFloat? {
+        var symStartX: CGFloat?
+        let symW = reservedSymbolWidth ?? (symbol.isEmpty ? 0 : (symbol as NSString).size(withAttributes: attrs).width)
+        if symW > 0 {
+            symStartX = segments.reduce(CGFloat(0)) { $0 + $1.width }
+            segments.append(Segment(text: omitSymbol ? "" : symbol, width: symW, attrs: attrs, yAdjust: 0))
             segments.append(Segment(text: "", width: symGap, attrs: attrs, yAdjust: 0))
         }
         let numW = (number as NSString).size(withAttributes: attrs).width
@@ -220,6 +307,7 @@ enum ComponentRenderer {
         let unitW = (unit as NSString).size(withAttributes: unitAttrs).width
         let yAdj = unitBaselineOffset(attrs: attrs, unitAttrs: unitAttrs)
         segments.append(Segment(text: unit, width: unitW, attrs: unitAttrs, yAdjust: yAdj))
+        return symStartX
     }
 
     private static func renderSegmentsImage(_ segments: [Segment], attrs: [NSAttributedString.Key: Any], menuBarHeight: CGFloat) -> NSImage {
@@ -241,6 +329,10 @@ enum ComponentRenderer {
     // MARK: - Network
 
     static func renderNetwork(ctx: NetworkContext, menuBarHeight: CGFloat) -> NSImage {
+        renderNetworkWithMetrics(ctx: ctx, menuBarHeight: menuBarHeight).image
+    }
+
+    static func renderNetworkWithMetrics(ctx: NetworkContext, menuBarHeight: CGFloat) -> (image: NSImage, metrics: NetworkSymbolSlotMetrics?) {
         let lineHeight = Settings.shared.fontSize + 2
         if Settings.shared.networkLayoutStyle == .horizontal {
             return renderNetworkHorizontal(ctx: ctx, menuBarHeight: menuBarHeight)
@@ -249,7 +341,7 @@ enum ComponentRenderer {
         }
     }
 
-    private static func renderNetworkVertical(ctx: NetworkContext, menuBarHeight: CGFloat, lineHeight: CGFloat) -> NSImage {
+    private static func renderNetworkVertical(ctx: NetworkContext, menuBarHeight: CGFloat, lineHeight: CGFloat) -> (image: NSImage, metrics: NetworkSymbolSlotMetrics?) {
         let settings = Settings.shared
         let font = settings.resolvedFont
         let attrs: [NSAttributedString.Key: Any] = [
@@ -268,23 +360,55 @@ enum ComponentRenderer {
         let upM = measureSpeedLine(upLine, attrs: attrs, unitAttrs: unitAttrs)
         let downM = measureSpeedLine(downLine, attrs: attrs, unitAttrs: unitAttrs)
 
-        let symColW = max(upM.symW, downM.symW)
+        let blinkPair = ctx.omitSymbols ? networkBlinkSymbolPair() : nil
+        let symColW: CGFloat
+        if let pair = blinkPair {
+            let ws = [pair.upInactive, pair.upActive, pair.downInactive, pair.downActive]
+                .map { ($0.isEmpty || $0 == " ") ? CGFloat(0) : ($0 as NSString).size(withAttributes: attrs).width }
+            symColW = ws.max() ?? 0
+        } else {
+            symColW = max(upM.symW, downM.symW)
+        }
         let numColW = max(upM.numW, downM.numW)
         let unitColW = max(upM.unitW, downM.unitW)
 
         let hasSymbol = symColW > 0
-        let netWidth = (hasSymbol ? symColW + symGap : 0) + numColW + unitGap + unitColW
+        let netWidth = ceil((hasSymbol ? symColW + symGap : 0) + numColW + unitGap + unitColW)
 
         let totalTextHeight = lineHeight * 2
         let topPadding = (menuBarHeight - totalTextHeight) / 2
+        let omitSym = ctx.omitSymbols && blinkPair != nil
 
-        return makeBitmapImage(size: NSSize(width: ceil(netWidth), height: menuBarHeight), isTemplate: true) {
-            drawSpeedLine(upLine, at: topPadding + lineHeight, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
-            drawSpeedLine(downLine, at: topPadding, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
+        let img = makeBitmapImage(size: NSSize(width: netWidth, height: menuBarHeight), isTemplate: true) {
+            drawSpeedLine(upLine, at: topPadding + lineHeight, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs, omitSymbol: omitSym)
+            drawSpeedLine(downLine, at: topPadding, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs, omitSymbol: omitSym)
         }
+
+        let metrics: NetworkSymbolSlotMetrics?
+        if let pair = blinkPair, symColW > 0 {
+            let glyphH = ceil(max(
+                ("○" as NSString).size(withAttributes: attrs).height,
+                ("X" as NSString).size(withAttributes: attrs).height
+            ))
+            let slotW = ceil(symColW)
+            metrics = NetworkSymbolSlotMetrics(
+                totalWidth: netWidth,
+                upRect: CGRect(x: 0, y: topPadding + lineHeight, width: slotW, height: glyphH),
+                downRect: CGRect(x: 0, y: topPadding, width: slotW, height: glyphH),
+                upInactive: pair.upInactive,
+                upActive: pair.upActive,
+                downInactive: pair.downInactive,
+                downActive: pair.downActive,
+                font: font,
+                rightAlign: true
+            )
+        } else {
+            metrics = nil
+        }
+        return (img, metrics)
     }
 
-    private static func renderNetworkHorizontal(ctx: NetworkContext, menuBarHeight: CGFloat) -> NSImage {
+    private static func renderNetworkHorizontal(ctx: NetworkContext, menuBarHeight: CGFloat) -> (image: NSImage, metrics: NetworkSymbolSlotMetrics?) {
         let settings = Settings.shared
         let font = settings.resolvedFont
         let attrs: [NSAttributedString.Key: Any] = [
@@ -297,12 +421,48 @@ enum ComponentRenderer {
         let upComp = SpeedFormatter.paddedSpeedComponents(ctx.upSpeed, decimals: settings.networkDecimals, intDigits: settings.networkIntDigits)
         let downComp = SpeedFormatter.paddedSpeedComponents(ctx.downSpeed, decimals: settings.networkDecimals, intDigits: settings.networkIntDigits)
 
-        var segments: [Segment] = []
-        appendSpeedSegments(symbol: ctx.symbols.up, number: upComp.number, unit: upComp.unit, attrs: attrs, unitAttrs: unitAttrs, symGap: symGap, unitGap: unitGap, into: &segments)
-        segments.append(Segment(text: "", width: 8, attrs: attrs, yAdjust: 0))
-        appendSpeedSegments(symbol: ctx.symbols.down, number: downComp.number, unit: downComp.unit, attrs: attrs, unitAttrs: unitAttrs, symGap: symGap, unitGap: unitGap, into: &segments)
+        let blinkPair = ctx.omitSymbols ? networkBlinkSymbolPair() : nil
+        let omitSym = ctx.omitSymbols && blinkPair != nil
+        let upReservedW: CGFloat? = blinkPair.map { pair in
+            max(
+                (pair.upInactive.isEmpty || pair.upInactive == " ") ? 0 : (pair.upInactive as NSString).size(withAttributes: attrs).width,
+                (pair.upActive.isEmpty || pair.upActive == " ") ? 0 : (pair.upActive as NSString).size(withAttributes: attrs).width
+            )
+        }
+        let downReservedW: CGFloat? = blinkPair.map { pair in
+            max(
+                (pair.downInactive.isEmpty || pair.downInactive == " ") ? 0 : (pair.downInactive as NSString).size(withAttributes: attrs).width,
+                (pair.downActive.isEmpty || pair.downActive == " ") ? 0 : (pair.downActive as NSString).size(withAttributes: attrs).width
+            )
+        }
 
-        return renderSegmentsImage(segments, attrs: attrs, menuBarHeight: menuBarHeight)
+        var segments: [Segment] = []
+        let upX = appendSpeedSegments(symbol: ctx.symbols.up, reservedSymbolWidth: upReservedW, number: upComp.number, unit: upComp.unit, attrs: attrs, unitAttrs: unitAttrs, symGap: symGap, unitGap: unitGap, omitSymbol: omitSym, into: &segments)
+        segments.append(Segment(text: "", width: 8, attrs: attrs, yAdjust: 0))
+        let downX = appendSpeedSegments(symbol: ctx.symbols.down, reservedSymbolWidth: downReservedW, number: downComp.number, unit: downComp.unit, attrs: attrs, unitAttrs: unitAttrs, symGap: symGap, unitGap: unitGap, omitSymbol: omitSym, into: &segments)
+
+        let img = renderSegmentsImage(segments, attrs: attrs, menuBarHeight: menuBarHeight)
+
+        let metrics: NetworkSymbolSlotMetrics?
+        if let pair = blinkPair, let ux = upX, let dx = downX, let uw = upReservedW, let dw = downReservedW, (uw > 0 || dw > 0) {
+            let textHeight = ("X" as NSString).size(withAttributes: attrs).height
+            let yOffset = (menuBarHeight - textHeight) / 2
+            let glyphH = ceil(max(("○" as NSString).size(withAttributes: attrs).height, textHeight))
+            metrics = NetworkSymbolSlotMetrics(
+                totalWidth: img.size.width,
+                upRect: CGRect(x: ux, y: yOffset, width: ceil(uw), height: glyphH),
+                downRect: CGRect(x: dx, y: yOffset, width: ceil(dw), height: glyphH),
+                upInactive: pair.upInactive,
+                upActive: pair.upActive,
+                downInactive: pair.downInactive,
+                downActive: pair.downActive,
+                font: font,
+                rightAlign: false
+            )
+        } else {
+            metrics = nil
+        }
+        return (img, metrics)
     }
 
     /// 网速单位属性（含单位字体）。若单位字号跟随数字则返回 base。
@@ -450,25 +610,134 @@ enum ComponentRenderer {
 
     // MARK: - Power
 
-    /// 电池进度条总宽度，用于布局测量
-    private static func batteryGlyphWidth(height: CGFloat, adapterConnected: Bool) -> CGFloat {
-        let body = round(height * 3.2)
-        let terminal = Settings.shared.batteryShowTerminal ? round(height * 0.28) + 1 : 0
-        let iconW = chargingIconWidth(height: height, adapterConnected: adapterConnected)
-        return body + terminal + iconW
+    private enum ChargingPowerTier {
+        case low     // < 10W（涓流/慢充）
+        case normal  // 10W ..< 45W
+        case high    // >= 45W（快充）
     }
 
-    /// 充电图标预留宽度（含间隔），不显示则为 0
-    private static func chargingIconWidth(height: CGFloat, adapterConnected: Bool) -> CGFloat {
-        guard adapterConnected else { return 0 }
-        let style = Settings.shared.chargingIconStyle
-        switch style {
-        case .none:      return 0
-        case .bolt:      return round(height * 0.62) + 2
-        case .boltH:     return round(height * 1.1) + 2
-        case .plug:      return round(height * 0.75) + 2
-        case .plugFront: return round(height * 0.7) + 2
+    private struct ResolvedChargingIcon {
+        let style: ChargingIconStyle
+        let position: ChargingIconPosition
+        let tier: ChargingPowerTier
+        let isIdlePlug: Bool
+    }
+
+    /// 根据设置与当前电源状态解析实际要绘制的充电图标形态
+    private static func resolveChargingIcon(ctx: PowerContext) -> ResolvedChargingIcon {
+        let settings = Settings.shared
+        let position = settings.chargingIconPosition
+        let rawStyle = settings.chargingIconStyle
+
+        guard ctx.adapterConnected, position != .frameOnly, rawStyle != .none else {
+            return ResolvedChargingIcon(style: .none, position: position, tier: .normal, isIdlePlug: false)
         }
+
+        // 功率分级仅在充电中生效
+        let tier: ChargingPowerTier
+        if settings.chargingPowerScale && ctx.charging {
+            if ctx.watts < 10 {
+                tier = .low
+            } else if ctx.watts >= 45 {
+                tier = .high
+            } else {
+                tier = .normal
+            }
+        } else {
+            tier = .normal
+        }
+
+        // 双态切换：已接电源但未充电（满电/限充）时改用更克制的插头/圆环符号
+        if settings.chargingDualState && !ctx.charging {
+            let idleStyle: ChargingIconStyle
+            switch rawStyle {
+            case .dot, .ring: idleStyle = .ring
+            case .plugFront:  idleStyle = .plugFront
+            case .usbc:       idleStyle = .usbc
+            case .magSafe:    idleStyle = .magSafe
+            default:          idleStyle = .plug
+            }
+            return ResolvedChargingIcon(style: idleStyle, position: position, tier: .normal, isIdlePlug: true)
+        }
+
+        // 按功率分级：竖闪电在快充时升级为双闪电
+        let effectiveStyle: ChargingIconStyle
+        if settings.chargingPowerScale && ctx.charging && rawStyle == .bolt && tier == .high {
+            effectiveStyle = .doubleBolt
+        } else {
+            effectiveStyle = rawStyle
+        }
+        return ResolvedChargingIcon(style: effectiveStyle, position: position, tier: tier, isIdlePlug: false)
+    }
+
+    /// 计算单个充电图标的绘制尺寸（不含外间距）
+    private static func chargingIconSize(style: ChargingIconStyle, tier: ChargingPowerTier, height: CGFloat, isOverlay: Bool) -> NSSize {
+        let hScale: CGFloat = isOverlay ? 0.84 : 1.0
+        let h = height * hScale
+        switch style {
+        case .none:
+            return .zero
+        case .bolt:
+            let wFactor: CGFloat = tier == .low ? 0.44 : 0.56
+            return NSSize(width: max(3, round(h * wFactor)), height: max(4, round(h * 0.90)))
+        case .boltH:
+            return NSSize(width: max(5, round(h * 1.05)), height: max(3, round(h * 0.62)))
+        case .plug:
+            return NSSize(width: max(4, round(h * 0.72)), height: max(4, round(h * 0.85)))
+        case .plugFront:
+            return NSSize(width: max(4, round(h * 0.66)), height: max(4, round(h * 0.92)))
+        case .chevrons:
+            let wFactor: CGFloat
+            switch tier {
+            case .low:    wFactor = 0.54
+            case .normal: wFactor = 0.92
+            case .high:   wFactor = 1.24
+            }
+            return NSSize(width: max(4, round(h * wFactor)), height: max(4, round(h * 0.78)))
+        case .magSafe:
+            return NSSize(width: max(5, round(h * 0.96)), height: max(4, round(h * 0.80)))
+        case .plus:
+            let scale: CGFloat = tier == .low ? 0.62 : (tier == .high ? 0.82 : 0.72)
+            let side = max(4, round(h * scale))
+            return NSSize(width: side, height: side)
+        case .doubleBolt:
+            return NSSize(width: max(6, round(h * 1.02)), height: max(4, round(h * 0.90)))
+        case .dot:
+            let scale: CGFloat = tier == .low ? 0.48 : (tier == .high ? 0.68 : 0.58)
+            let side = max(3, round(h * scale))
+            return NSSize(width: side, height: side)
+        case .ring:
+            let scale: CGFloat = tier == .low ? 0.62 : (tier == .high ? 0.82 : 0.72)
+            let side = max(4, round(h * scale))
+            return NSSize(width: side, height: side)
+        case .usbc:
+            return NSSize(width: max(5, round(h * 1.02)), height: max(4, round(h * 0.64)))
+        }
+    }
+
+    /// 充电图标在电池外占用的宽度（含间距）；overlay / frameOnly / none 为 0
+    private static func chargingIconReserveWidth(resolved: ResolvedChargingIcon, height: CGFloat) -> CGFloat {
+        guard resolved.style != .none else { return 0 }
+        switch resolved.position {
+        case .trailing, .leading:
+            let sz = chargingIconSize(style: resolved.style, tier: resolved.tier, height: height, isOverlay: false)
+            return sz.width + 2
+        case .replaceTerminal:
+            let sz = chargingIconSize(style: resolved.style, tier: resolved.tier, height: height, isOverlay: false)
+            return sz.width + 1
+        case .overlay, .frameOnly:
+            return 0
+        }
+    }
+
+    /// 电池进度条总宽度，用于布局测量
+    private static func batteryGlyphWidth(height: CGFloat, ctx: PowerContext) -> CGFloat {
+        let body = round(height * 3.2)
+        let resolved = resolveChargingIcon(ctx: ctx)
+        let iconW = chargingIconReserveWidth(resolved: resolved, height: height)
+        let hideTerminal = resolved.position == .replaceTerminal && resolved.style != .none
+        let terminal = (Settings.shared.batteryShowTerminal && !hideTerminal) ? round(height * 0.28) + 1 : 0
+        return body + terminal + iconW
     }
 
     /// 竖向闪电符号
@@ -490,16 +759,153 @@ enum ComponentRenderer {
     private static func drawBoltHorizontal(in rect: NSRect, color: NSColor) {
         let w = rect.width; let h = rect.height
         let x = rect.minX; let y = rect.minY
-        // 镜像竖闪电的 x/y 坐标，做横向版本：左侧为尖端，右侧为宽端
         let path = NSBezierPath()
-        path.move(to: NSPoint(x: x, y: y + h * 0.42))           // 左尖
-        path.line(to: NSPoint(x: x + w * 0.48, y: y + h * 0.90)) // 右上
-        path.line(to: NSPoint(x: x + w * 0.48, y: y + h * 0.56)) // 折回
-        path.line(to: NSPoint(x: x + w, y: y + h * 0.58))        // 右下宽端
-        path.line(to: NSPoint(x: x + w * 0.52, y: y + h * 0.10)) // 右上
-        path.line(to: NSPoint(x: x + w * 0.52, y: y + h * 0.44)) // 折回
+        path.move(to: NSPoint(x: x, y: y + h * 0.42))
+        path.line(to: NSPoint(x: x + w * 0.48, y: y + h * 0.90))
+        path.line(to: NSPoint(x: x + w * 0.48, y: y + h * 0.56))
+        path.line(to: NSPoint(x: x + w, y: y + h * 0.58))
+        path.line(to: NSPoint(x: x + w * 0.52, y: y + h * 0.10))
+        path.line(to: NSPoint(x: x + w * 0.52, y: y + h * 0.44))
         path.close()
         color.setFill(); path.fill()
+    }
+
+    /// 双闪电（快充风格）
+    private static func drawDoubleBolt(in rect: NSRect, color: NSColor, animPhase: Int, animateFlow: Bool) {
+        let gap = max(0.5, rect.width * 0.08)
+        let eachW = (rect.width - gap) / 2
+        let leftRect = NSRect(x: rect.minX, y: rect.minY, width: eachW, height: rect.height)
+        let rightRect = NSRect(x: rect.minX + eachW + gap, y: rect.minY, width: eachW, height: rect.height)
+        if animateFlow {
+            let phase = animPhase % 2
+            drawBoltVertical(in: leftRect, color: color.withAlphaComponent(phase == 0 ? 1.0 : 0.35))
+            drawBoltVertical(in: rightRect, color: color.withAlphaComponent(phase == 1 ? 1.0 : 0.35))
+        } else {
+            drawBoltVertical(in: leftRect, color: color)
+            drawBoltVertical(in: rightRect, color: color)
+        }
+    }
+
+    /// 箭头能量流（按功率分级 1/2/3 个右尖括号，支持 flow 动效）
+    private static func drawChevrons(in rect: NSRect, color: NSColor, tier: ChargingPowerTier, animPhase: Int, animateFlow: Bool) {
+        let count: Int
+        switch tier {
+        case .low:    count = 1
+        case .normal: count = 2
+        case .high:   count = 3
+        }
+        let strokeW = max(1.0, min(1.6, rect.height * 0.22))
+        let halfStroke = strokeW / 2
+        let topY = rect.maxY - halfStroke
+        let botY = rect.minY + halfStroke
+        let midY = rect.midY
+        let usableW = max(2, rect.width - strokeW)
+        let stepX = count == 1 ? 0 : usableW / CGFloat(count)
+        let tipW = count == 1 ? usableW : max(1.8, stepX * 0.85)
+        let activeIdx = animateFlow ? (animPhase % count) : -1
+
+        for i in 0..<count {
+            let startX = rect.minX + halfStroke + CGFloat(i) * (count == 1 ? 0 : (usableW - tipW) / CGFloat(count - 1))
+            let p = NSBezierPath()
+            p.move(to: NSPoint(x: startX, y: topY))
+            p.line(to: NSPoint(x: startX + tipW, y: midY))
+            p.line(to: NSPoint(x: startX, y: botY))
+            p.lineWidth = strokeW
+            p.lineCapStyle = .round
+            p.lineJoinStyle = .round
+            let alpha: CGFloat = (animateFlow && count > 1) ? (i == activeIdx ? 1.0 : 0.32) : 1.0
+            color.withAlphaComponent(alpha).setStroke()
+            p.stroke()
+        }
+    }
+
+    /// MagSafe 磁吸头（左侧扁平磁吸头 + 右侧短线缆）
+    private static func drawMagSafe(in rect: NSRect, color: NSColor) {
+        let w = rect.width; let h = rect.height
+        let x = rect.minX; let y = rect.minY
+        color.setFill()
+
+        // 磁吸触点边（左细条）
+        let lipW = max(1.0, w * 0.15)
+        NSBezierPath(roundedRect: NSRect(x: x, y: y + h * 0.08, width: lipW, height: h * 0.84),
+                     xRadius: max(0.5, lipW * 0.3), yRadius: max(0.5, lipW * 0.3)).fill()
+
+        // 磁吸头主体（圆角矩形）
+        let headX = x + lipW + max(0.5, w * 0.05)
+        let headW = w * 0.45
+        let headH = h * 0.72
+        let headY = y + (h - headH) / 2
+        let headRect = NSRect(x: headX, y: headY, width: headW, height: headH)
+        NSBezierPath(roundedRect: headRect, xRadius: max(1, h * 0.14), yRadius: max(1, h * 0.14)).fill()
+
+        // 磁吸指示小点（中间透明打孔）
+        if headH >= 4 && headW >= 3 {
+            let dotR = max(0.5, min(headW, headH) * 0.18)
+            let dotRect = NSRect(x: headRect.midX - dotR, y: headRect.midY - dotR, width: dotR * 2, height: dotR * 2)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current?.compositingOperation = .destinationOut
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // 右侧线缆短柄
+        let cordX = headRect.maxX
+        let cordW = max(1, x + w - cordX)
+        let cordH = max(1.1, h * 0.24)
+        let cordY = y + (h - cordH) / 2
+        color.setFill()
+        NSBezierPath(roundedRect: NSRect(x: cordX, y: cordY, width: cordW, height: cordH),
+                     xRadius: cordH / 2, yRadius: cordH / 2).fill()
+    }
+
+    /// 极简加号 +
+    private static func drawPlus(in rect: NSRect, color: NSColor) {
+        let thickness = max(1.1, min(rect.width, rect.height) * 0.28)
+        let hBar = NSRect(x: rect.minX, y: rect.midY - thickness / 2, width: rect.width, height: thickness)
+        let vBar = NSRect(x: rect.midX - thickness / 2, y: rect.minY, width: thickness, height: rect.height)
+        let r = thickness * 0.25
+        color.setFill()
+        NSBezierPath(roundedRect: hBar, xRadius: r, yRadius: r).fill()
+        NSBezierPath(roundedRect: vBar, xRadius: r, yRadius: r).fill()
+    }
+
+    /// 实心圆点 ●
+    private static func drawDot(in rect: NSRect, color: NSColor) {
+        color.setFill()
+        NSBezierPath(ovalIn: rect).fill()
+    }
+
+    /// 圆环 ◎（高度较大时加中心小点）
+    private static func drawRing(in rect: NSRect, color: NSColor) {
+        let lineW = max(1.0, min(rect.width, rect.height) * 0.22)
+        let insetRect = rect.insetBy(dx: lineW / 2, dy: lineW / 2)
+        let p = NSBezierPath(ovalIn: insetRect)
+        p.lineWidth = lineW
+        color.setStroke()
+        p.stroke()
+        if min(rect.width, rect.height) >= 6.5 {
+            let dotR = max(0.7, min(rect.width, rect.height) * 0.16)
+            color.setFill()
+            NSBezierPath(ovalIn: NSRect(x: rect.midX - dotR, y: rect.midY - dotR, width: dotR * 2, height: dotR * 2)).fill()
+        }
+    }
+
+    /// USB-C 胶囊接口（圆角外框 + 内部横芯）
+    private static func drawUSBC(in rect: NSRect, color: NSColor) {
+        let lineW = max(0.9, min(rect.height * 0.22, 1.3))
+        let outer = rect.insetBy(dx: lineW / 2, dy: lineW / 2)
+        let p = NSBezierPath(roundedRect: outer, xRadius: outer.height / 2, yRadius: outer.height / 2)
+        p.lineWidth = lineW
+        color.setStroke()
+        p.stroke()
+
+        // 内部横芯条
+        let barW = max(1.5, outer.width * 0.56)
+        let barH = max(0.9, lineW * 0.9)
+        let bar = NSRect(x: rect.midX - barW / 2, y: rect.midY - barH / 2, width: barW, height: barH)
+        color.setFill()
+        NSBezierPath(roundedRect: bar, xRadius: barH / 2, yRadius: barH / 2).fill()
     }
 
     /// 插头图标（矩形主体 + 两根插脚）
@@ -558,40 +964,75 @@ enum ComponentRenderer {
     }
 
     /// 分发绘制充电图标
-    private static func drawChargingIcon(in rect: NSRect, color: NSColor) {
-        switch Settings.shared.chargingIconStyle {
-        case .none:      break
-        case .bolt:      drawBoltVertical(in: rect, color: color)
-        case .boltH:     drawBoltHorizontal(in: rect, color: color)
-        case .plug:      drawPlugIcon(in: rect, color: color)
-        case .plugFront: drawPlugFrontIcon(in: rect, color: color)
+    private static func drawChargingIcon(
+        style: ChargingIconStyle,
+        tier: ChargingPowerTier,
+        in rect: NSRect,
+        color: NSColor,
+        animPhase: Int = 0,
+        animateFlow: Bool = false
+    ) {
+        let drawColor: NSColor
+        if animateFlow && style != .chevrons && style != .doubleBolt {
+            let alphas: [CGFloat] = [1.0, 0.72, 0.42, 0.72]
+            drawColor = color.withAlphaComponent(alphas[animPhase % alphas.count])
+        } else {
+            drawColor = color
+        }
+
+        switch style {
+        case .none:       break
+        case .bolt:       drawBoltVertical(in: rect, color: drawColor)
+        case .boltH:      drawBoltHorizontal(in: rect, color: drawColor)
+        case .plug:       drawPlugIcon(in: rect, color: drawColor)
+        case .plugFront:  drawPlugFrontIcon(in: rect, color: drawColor)
+        case .chevrons:   drawChevrons(in: rect, color: color, tier: tier, animPhase: animPhase, animateFlow: animateFlow)
+        case .magSafe:    drawMagSafe(in: rect, color: drawColor)
+        case .plus:       drawPlus(in: rect, color: drawColor)
+        case .doubleBolt: drawDoubleBolt(in: rect, color: color, animPhase: animPhase, animateFlow: animateFlow)
+        case .dot:        drawDot(in: rect, color: drawColor)
+        case .ring:       drawRing(in: rect, color: drawColor)
+        case .usbc:       drawUSBC(in: rect, color: drawColor)
         }
     }
 
     /// 绘制一个电量比例填充的进度条。
     /// - color: 边框/充电图标颜色（模板前景色）
-    /// - fillColor: 电量填充颜色（低电量红 / 低电量模式橙 / 否则同 color）
-    private static func drawBatteryGlyph(at origin: CGPoint, height: CGFloat, percentage: Int, color: NSColor, fillColor: NSColor? = nil, adapterConnected: Bool) {
+    /// - fillColor: 电量填充颜色（低电量红 / 低电量模式橙 / 充电绿 / 否则同 color）
+    private static func drawBatteryGlyph(at origin: CGPoint, height: CGFloat, ctx: PowerContext, color: NSColor, fillColor: NSColor? = nil) {
         let settings = Settings.shared
         let fill = fillColor ?? color
-        let lineWidth: CGFloat = 1
-        let slanted = settings.batteryEdgeStyle == .slanted
-        // 充电图标预留区（充电器接上才显示）
-        let iconReserve = chargingIconWidth(height: height, adapterConnected: adapterConnected)
-        let fullWidth = batteryGlyphWidth(height: height, adapterConnected: adapterConnected) - iconReserve
+        let resolved = resolveChargingIcon(ctx: ctx)
+        let animateShimmer = ctx.charging && settings.chargingAnimationStyle == .shimmer
+        let animateFlow = ctx.charging && settings.chargingAnimationStyle == .flow && !resolved.isIdlePlug
+        let isFrameOnly = resolved.position == .frameOnly
+        let lineWidth: CGFloat
+        if isFrameOnly && ctx.charging {
+            lineWidth = 1.5
+        } else if isFrameOnly && ctx.adapterConnected {
+            lineWidth = 1.25
+        } else {
+            lineWidth = 1.0
+        }
 
-        // 正极小方块尺寸
-        let showTerminal = settings.batteryShowTerminal
+        let slanted = settings.batteryEdgeStyle == .slanted
+        let iconReserve = chargingIconReserveWidth(resolved: resolved, height: height)
+        let fullBatteryWidth = batteryGlyphWidth(height: height, ctx: ctx) - iconReserve
+        let bodyOriginX: CGFloat = (resolved.position == .leading && iconReserve > 0) ? (origin.x + iconReserve) : origin.x
+
+        // 正极小方块尺寸（replaceTerminal 启用充电图标时让位）
+        let hideTerminal = resolved.position == .replaceTerminal && resolved.style != .none
+        let showTerminal = settings.batteryShowTerminal && !hideTerminal
         let terminalW = showTerminal ? round(height * 0.28) : 0
         let terminalH = round(height * 0.4)
         let radius: CGFloat = settings.batteryRoundedCorners ? max(1, round(height * 0.18)) : 0
         // 斜切量：仅内部进度条右边缘倾斜，外框保持矩形
         let slant: CGFloat = slanted ? max(2, round(height * 0.35)) : 0
         // 主体矩形宽度只扣除正极方块，外框不因斜切外扩
-        let bodyWidth = fullWidth - (showTerminal ? terminalW + 1 : 0)
+        let bodyWidth = fullBatteryWidth - (showTerminal ? terminalW + 1 : 0)
 
         let barRect = NSRect(
-            x: origin.x + lineWidth / 2,
+            x: bodyOriginX + lineWidth / 2,
             y: origin.y + lineWidth / 2,
             width: bodyWidth - lineWidth,
             height: height - lineWidth
@@ -608,6 +1049,16 @@ enum ComponentRenderer {
         color.setStroke()
         border.stroke()
 
+        // 仅外框变化模式：充电时在上下中心加极简能量刻度
+        if isFrameOnly && ctx.charging {
+            let tickW = max(3, round(barRect.width * 0.32))
+            let tickH = max(0.8, 1.0)
+            let tickX = barRect.midX - tickW / 2
+            color.setFill()
+            NSBezierPath(rect: NSRect(x: tickX, y: origin.y, width: tickW, height: tickH)).fill()
+            NSBezierPath(rect: NSRect(x: tickX, y: origin.y + height - tickH, width: tickW, height: tickH)).fill()
+        }
+
         // 正极小方块（贴在电池主体右侧，垂直居中）
         if showTerminal {
             let termX = barRect.maxX + 1
@@ -623,11 +1074,11 @@ enum ComponentRenderer {
 
         // 内部按电量比例填充
         let inset: CGFloat = lineWidth + 0.5
-        let fillMaxW = barRect.width - inset * 2
-        let pct = CGFloat(min(max(percentage, 0), 100)) / 100
+        let fillMaxW = max(0, barRect.width - inset * 2)
+        let pct = CGFloat(min(max(ctx.percentage, 0), 100)) / 100
         let fillW = fillMaxW * pct
         if fillW > 0.5 {
-            fill.setFill()
+            let fillPath: NSBezierPath
             if slant > 0 {
                 // 斜切填充：右边缘保持固定倾斜量，仅在接近满电时裁剪以防越过外框内边缘
                 let x0 = barRect.minX + inset
@@ -640,51 +1091,109 @@ enum ComponentRenderer {
                 p.line(to: NSPoint(x: x0 + fillW + localSlant, y: yt))
                 p.line(to: NSPoint(x: x0, y: yt))
                 p.close()
-                p.fill()
+                fillPath = p
             } else {
                 let fillRect = NSRect(
                     x: barRect.minX + inset,
                     y: barRect.minY + inset,
                     width: fillW,
-                    height: barRect.height - inset * 2
+                    height: max(0.5, barRect.height - inset * 2)
                 )
                 let fillRadius = radius > 0 ? max(0, radius - inset) : 0
-                let fillPath = fillRadius > 0
+                fillPath = fillRadius > 0
                     ? NSBezierPath(roundedRect: fillRect, xRadius: fillRadius, yRadius: fillRadius)
                     : NSBezierPath(rect: fillRect)
-                fillPath.fill()
+            }
+            fill.setFill()
+            fillPath.fill()
+
+            // 流光扫过动效（用半透明 destinationOut 形成适配深浅模式的透光高光带）
+            if animateShimmer {
+                let phase = CGFloat(ctx.chargingAnimPhase % 6) / 5.0
+                let bandW = max(2.0, barRect.width * 0.24)
+                let sweepStart = barRect.minX - bandW
+                let sweepSpan = fillW + bandW * 2
+                let bx = sweepStart + sweepSpan * phase
+                let skew = max(1.0, barRect.height * 0.35)
+                let band = NSBezierPath()
+                band.move(to: NSPoint(x: bx, y: barRect.minY))
+                band.line(to: NSPoint(x: bx + bandW, y: barRect.minY))
+                band.line(to: NSPoint(x: bx + bandW + skew, y: barRect.maxY))
+                band.line(to: NSPoint(x: bx + skew, y: barRect.maxY))
+                band.close()
+
+                NSGraphicsContext.saveGraphicsState()
+                fillPath.addClip()
+                NSGraphicsContext.current?.compositingOperation = .destinationOut
+                NSColor.black.withAlphaComponent(0.38).setFill()
+                band.fill()
+                NSGraphicsContext.restoreGraphicsState()
             }
         }
 
-        // 充电器接上时在电池图标右侧绘制充电图标
-        if adapterConnected && iconReserve > 0 {
-            let style = settings.chargingIconStyle
-            let iconGap: CGFloat = 2
-            let iconX = origin.x + fullWidth + iconGap
-            let iconRect: NSRect
-            switch style {
-            case .bolt:
-                let boltW = round(height * 0.55)
-                let boltH = round(height * 0.9)
-                iconRect = NSRect(x: iconX, y: origin.y + (height - boltH) / 2, width: boltW, height: boltH)
-            case .boltH:
-                let boltW = round(height * 1.05)
-                let boltH = round(height * 0.6)
-                iconRect = NSRect(x: iconX, y: origin.y + (height - boltH) / 2, width: boltW, height: boltH)
-            case .plug:
-                let plugW = round(height * 0.7)
-                let plugH = round(height * 0.85)
-                iconRect = NSRect(x: iconX, y: origin.y + (height - plugH) / 2, width: plugW, height: plugH)
-            case .plugFront:
-                let plugW = round(height * 0.65)
-                let plugH = round(height * 0.92)
-                iconRect = NSRect(x: iconX, y: origin.y + (height - plugH) / 2, width: plugW, height: plugH)
-            case .none:
-                iconRect = .zero
+        // 绘制充电图标
+        guard resolved.style != .none else { return }
+        let isOverlay = resolved.position == .overlay
+        let iconSize = chargingIconSize(style: resolved.style, tier: resolved.tier, height: height, isOverlay: isOverlay)
+
+        switch resolved.position {
+        case .trailing:
+            let iconRect = NSRect(
+                x: bodyOriginX + fullBatteryWidth + 2,
+                y: origin.y + (height - iconSize.height) / 2,
+                width: iconSize.width,
+                height: iconSize.height
+            )
+            drawChargingIcon(style: resolved.style, tier: resolved.tier, in: iconRect, color: color, animPhase: ctx.chargingAnimPhase, animateFlow: animateFlow)
+
+        case .leading:
+            let iconRect = NSRect(
+                x: origin.x,
+                y: origin.y + (height - iconSize.height) / 2,
+                width: iconSize.width,
+                height: iconSize.height
+            )
+            drawChargingIcon(style: resolved.style, tier: resolved.tier, in: iconRect, color: color, animPhase: ctx.chargingAnimPhase, animateFlow: animateFlow)
+
+        case .replaceTerminal:
+            let iconRect = NSRect(
+                x: barRect.maxX + 1,
+                y: origin.y + (height - iconSize.height) / 2,
+                width: iconSize.width,
+                height: iconSize.height
+            )
+            drawChargingIcon(style: resolved.style, tier: resolved.tier, in: iconRect, color: color, animPhase: ctx.chargingAnimPhase, animateFlow: animateFlow)
+
+        case .overlay:
+            let iconRect = NSRect(
+                x: barRect.midX - iconSize.width / 2,
+                y: barRect.midY - iconSize.height / 2,
+                width: iconSize.width,
+                height: iconSize.height
+            )
+            // macOS 风格透明描边光环：先在四周打出一圈细透明缝，再绘制实心图标，任何电量百分比下都清晰
+            let haloOffsets: [NSPoint] = [
+                NSPoint(x: -0.6, y: 0), NSPoint(x: 0.6, y: 0),
+                NSPoint(x: 0, y: -0.6), NSPoint(x: 0, y: 0.6),
+                NSPoint(x: 0, y: 0)
+            ]
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current?.compositingOperation = .destinationOut
+            for offset in haloOffsets {
+                drawChargingIcon(
+                    style: resolved.style,
+                    tier: resolved.tier,
+                    in: iconRect.offsetBy(dx: offset.x, dy: offset.y),
+                    color: .black,
+                    animPhase: ctx.chargingAnimPhase,
+                    animateFlow: false
+                )
             }
-            if style != .none {
-                drawChargingIcon(in: iconRect, color: color)
-            }
+            NSGraphicsContext.restoreGraphicsState()
+            drawChargingIcon(style: resolved.style, tier: resolved.tier, in: iconRect, color: color, animPhase: ctx.chargingAnimPhase, animateFlow: animateFlow)
+
+        case .frameOnly:
+            break
         }
     }
 
@@ -696,6 +1205,9 @@ enum ComponentRenderer {
         }
         if settings.batteryColorWhenLow && !ctx.charging && ctx.percentage <= 20 {
             return .systemRed      // 电量低：红色（与 macOS 一致）
+        }
+        if settings.batteryColorWhenCharging && ctx.charging {
+            return .systemGreen    // 充电中：绿色
         }
         return nil
     }
@@ -761,10 +1273,10 @@ enum ComponentRenderer {
         let pctNumW = sNum.width
         let pctUnitW = (pctUnit as NSString).size(withAttributes: unitAttrs).width
         let batteryH = max(5, round(sNum.height * 0.62))
-        let batteryW = batteryGlyphWidth(height: batteryH, adapterConnected: ctx.adapterConnected)
+        let batteryW = batteryGlyphWidth(height: batteryH, ctx: ctx)
         let line2W = showBattery ? batteryW : (pctNumW + pctUnitW)
 
-        // 电池填充颜色：低电量红 / 低电量模式橙。着色时整张图非模板绘制。
+        // 电池填充颜色：低电量红 / 低电量模式橙 / 充电绿。着色时整张图非模板绘制。
         let fillColor = showBattery ? batteryFillColor(ctx: ctx) : nil
         let isTemplate = (fillColor == nil)
 
@@ -778,7 +1290,7 @@ enum ComponentRenderer {
                 // 第二行左对齐：电池图标或百分比
                 if showBattery {
                     let batteryY = topPadding + (powerLineHeight - batteryH) / 2
-                    drawBatteryGlyph(at: NSPoint(x: 0, y: batteryY), height: batteryH, percentage: ctx.percentage, color: color, fillColor: fillColor, adapterConnected: ctx.adapterConnected)
+                    drawBatteryGlyph(at: NSPoint(x: 0, y: batteryY), height: batteryH, ctx: ctx, color: color, fillColor: fillColor)
                 } else {
                     (pctNum as NSString).draw(at: NSPoint(x: 0, y: topPadding), withAttributes: attrs)
                     (pctUnit as NSString).draw(at: NSPoint(x: pctNumW, y: topPadding + unitYAdj), withAttributes: unitAttrs)
@@ -795,7 +1307,7 @@ enum ComponentRenderer {
                 let x = line1W + sectionGap
                 if showBattery {
                     let batteryY = yOffset + (textHeight - batteryH) / 2
-                    drawBatteryGlyph(at: NSPoint(x: x, y: batteryY), height: batteryH, percentage: ctx.percentage, color: color, fillColor: fillColor, adapterConnected: ctx.adapterConnected)
+                    drawBatteryGlyph(at: NSPoint(x: x, y: batteryY), height: batteryH, ctx: ctx, color: color, fillColor: fillColor)
                 } else {
                     (pctNum as NSString).draw(at: NSPoint(x: x, y: yOffset), withAttributes: attrs)
                     (pctUnit as NSString).draw(at: NSPoint(x: x + pctNumW, y: yOffset + unitYAdj), withAttributes: unitAttrs)
@@ -1202,6 +1714,22 @@ enum ComponentRenderer {
         path.stroke()
     }
 
+    /// 将模板 SF Symbol 按当前外观的 `color` 直接着色绘制到上下文，避免在非模板合成图（如深色模式 + 彩色封面/进度条）中退化为纯黑不可见。
+    private static func drawTintedSymbol(_ image: NSImage, in rect: NSRect, color: NSColor, alpha: CGFloat) {
+        if let cgCtx = NSGraphicsContext.current?.cgContext {
+            cgCtx.saveGState()
+            cgCtx.beginTransparencyLayer(in: rect.insetBy(dx: -1, dy: -1), auxiliaryInfo: nil)
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: alpha)
+            cgCtx.setBlendMode(.sourceIn)
+            cgCtx.setFillColor(color.cgColor)
+            cgCtx.fill(rect.insetBy(dx: -1, dy: -1))
+            cgCtx.endTransparencyLayer()
+            cgCtx.restoreGState()
+        } else {
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: alpha)
+        }
+    }
+
     /// 供下拉菜单使用的设备类型状态图标（template 位图）。
     static func volumeMenuIcon(for kind: OutputDeviceKind, level: Double = 0.7, muted: Bool = false, hasVolumeControl: Bool = true, isPresent: Bool = true, pointSize: CGFloat = 13) -> NSImage? {
         guard let resolved = resolveVolumeSymbol(
@@ -1217,7 +1745,7 @@ enum ComponentRenderer {
         let size = resolved.image.size
         return makeBitmapImage(size: size, isTemplate: true) {
             let rect = NSRect(origin: .zero, size: size)
-            resolved.image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: resolved.alpha)
+            drawTintedSymbol(resolved.image, in: rect, color: .controlTextColor, alpha: resolved.alpha)
             if resolved.needsOverlaySlash {
                 drawKnockoutSlash(in: rect, color: .controlTextColor)
             }
@@ -1259,7 +1787,7 @@ enum ComponentRenderer {
         let drawY = slotRect.minY + (slotRect.height - imgSize.height) / 2
         let drawRect = NSRect(x: drawX, y: drawY, width: imgSize.width, height: imgSize.height)
 
-        resolved.image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: resolved.alpha)
+        drawTintedSymbol(resolved.image, in: drawRect, color: color, alpha: resolved.alpha)
         if resolved.needsOverlaySlash {
             drawKnockoutSlash(in: drawRect, color: color)
         }
@@ -1624,15 +2152,147 @@ enum ComponentRenderer {
         )
     }
 
-    /// 判断当前曲目是否需要滚动（仅在开启滚动模式且歌名实际超出宽度时才需要 30fps 驱动）
-    static func nowPlayingNeedsScroll(sample: NowPlayingSample?) -> Bool {
+    /// 单行化菜单栏播放标题（处理 Chrome/抖音/B站等来源自带的换行符）：
+    /// - 不长（合并后 ≤ 24 字符）：方案 1，换行替换为空格并合并成一行；
+    /// - 很长（合并后 > 24 字符）：方案 2，仅保留首个非空行，避免话题标签拖长标题。
+    static func normalizeNowPlayingTitle(_ raw: String) -> String {
+        let lines = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard lines.count > 1 else { return lines.first ?? "" }
+        let joined = lines.joined(separator: " ")
+        return joined.count <= 24 ? joined : lines[0]
+    }
+
+    /// 解析歌名栏实际显示文本：有非空歌词时优先显示歌词，否则回退显示歌名。
+    static func resolvedNowPlayingText(sample: NowPlayingSample, lyric: String?) -> String {
+        if let lyric = lyric {
+            let normalized = normalizeNowPlayingTitle(lyric)
+            if !normalized.isEmpty {
+                return normalized
+            }
+        }
+        return normalizeNowPlayingTitle(sample.title)
+    }
+
+    /// 判断当前曲目是否需要滚动（仅在开启滚动模式且实际显示文本超出宽度时才需要 30fps 驱动）
+    static func nowPlayingNeedsScroll(sample: NowPlayingSample?, lyric: String? = nil) -> Bool {
         let settings = Settings.shared
         guard settings.nowPlayingOverflow == .scroll,
               let sample = sample, sample.isPlaying else { return false }
         let textRegionW = settings.nowPlayingTextWidth
         guard textRegionW > 0 else { return false }
+        let title = resolvedNowPlayingText(sample: sample, lyric: lyric)
         let titleAttrs: [NSAttributedString.Key: Any] = [.font: settings.resolvedNowPlayingFont]
-        return (sample.title as NSString).size(withAttributes: titleAttrs).width > textRegionW
+        return (title as NSString).size(withAttributes: titleAttrs).width > textRegionW
+    }
+
+    /// 计算正在播放组件上栏歌名/歌词的布局度量（仅播放中返回非 nil）。
+    static func nowPlayingTitleMetrics(ctx: NowPlayingContext, menuBarHeight: CGFloat) -> NowPlayingTitleMetrics? {
+        guard let sample = ctx.sample, sample.isPlaying else { return nil }
+        let settings = Settings.shared
+        let font = settings.resolvedNowPlayingFont
+        let textColor = NSColor.labelColor
+        let title = resolvedNowPlayingText(sample: sample, lyric: ctx.lyric)
+
+        let showProgress = settings.nowPlayingShowProgress
+        let artSlotOn = settings.nowPlayingShowArtwork
+        let hasArtwork = artSlotOn && sample.artwork != nil
+        let artFallback = settings.nowPlayingArtworkFallback
+        let showArtSlot = artSlotOn && (hasArtwork || artFallback == .placeholder)
+        let artSize: CGFloat = showArtSlot ? CGFloat(nowPlayingArtworkSize) : 0
+        let artGap: CGFloat = showArtSlot ? 3 : 0
+
+        let textRegionW = settings.nowPlayingTextWidth
+        let textX = artSize + artGap
+        let totalWidth = textRegionW > 0 ? artSize + artGap + textRegionW : artSize + artGap
+
+        let timeFont = NSFont.monospacedDigitSystemFont(ofSize: min(9, max(6, font.pointSize - 2)), weight: .regular)
+        let timeAttrs: [NSAttributedString.Key: Any] = [.font: timeFont, .foregroundColor: textColor]
+        let timeProbeH = ("0:00" as NSString).size(withAttributes: timeAttrs).height
+
+        let leftMode: NowPlayingTimeMode = showProgress ? settings.nowPlayingLeftTime : .hidden
+        let rightMode: NowPlayingTimeMode = showProgress ? settings.nowPlayingRightTime : .hidden
+        let hasLeft = leftMode == .elapsed || (leftMode == .duration && sample.duration > 0) || (leftMode == .remaining && sample.duration > 0)
+        let hasRight = rightMode == .elapsed || (rightMode == .duration && sample.duration > 0) || (rightMode == .remaining && sample.duration > 0)
+        let timesVisible = hasLeft || hasRight
+
+        let layout = settings.nowPlayingProgressLayout
+        let timeGapToBar: CGFloat = 0.5
+        let barBottomPad: CGFloat = 0.5
+        let progressH: CGFloat = showProgress ? (layout == .above ? 1 : nowPlayingProgressHeight) : 0
+
+        let rowH: CGFloat
+        if !showProgress {
+            rowH = 0
+        } else if layout == .above && timesVisible {
+            rowH = timeProbeH + timeGapToBar + progressH + barBottomPad
+        } else if timesVisible {
+            rowH = max(timeProbeH + 2, progressH + 1.5)
+        } else {
+            rowH = progressH + 1.5
+        }
+
+        let titleFont = font
+        var titleAttrs: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: textColor]
+
+        let scrollMode = settings.nowPlayingOverflow == .scroll
+        let titleRawW = (title as NSString).size(withAttributes: titleAttrs).width
+        let titleScroll = scrollMode && titleRawW > textRegionW && textRegionW > 0
+        let drawnTitle: String = titleScroll ? title : nowPlayingTruncate(title, font: titleFont, maxWidth: textRegionW)
+        let naturalTitleW = titleScroll ? titleRawW : (drawnTitle as NSString).size(withAttributes: titleAttrs).width
+
+        if !titleScroll, settings.nowPlayingTextAlign == .justified, !drawnTitle.isEmpty, drawnTitle.count > 1, naturalTitleW < textRegionW {
+            titleAttrs[.kern] = (textRegionW - naturalTitleW) / CGFloat(drawnTitle.count)
+        }
+
+        let titleLocalX: CGFloat
+        if titleScroll {
+            titleLocalX = 0
+        } else {
+            switch settings.nowPlayingTextAlign {
+            case .center: titleLocalX = (textRegionW - naturalTitleW) / 2
+            case .right: titleLocalX = textRegionW - naturalTitleW
+            case .left, .justified: titleLocalX = 0
+            }
+        }
+
+        let titleH = (drawnTitle as NSString).size(withAttributes: titleAttrs).height
+        let pad: CGFloat = 1
+        let titleY = settings.nowPlayingProgressPos == .bottom
+            ? max(pad, menuBarHeight - titleH - pad)
+            : max(rowH + pad, pad)
+
+        let clipInset: CGFloat = 1.5
+        let titleClipY: CGFloat = settings.nowPlayingProgressPos == .bottom ? max(0, rowH - clipInset) : 0
+        let titleClipH: CGFloat = max(0, menuBarHeight - titleClipY - (settings.nowPlayingProgressPos == .top ? max(0, rowH - clipInset) : 0))
+
+        let karaokeProgress: Double? = (ctx.lyric != nil && !drawnTitle.isEmpty)
+            ? ctx.lyricProgress.map { min(max($0, 0), 1) }
+            : nil
+        let visualTitleW = (!titleScroll && settings.nowPlayingTextAlign == .justified && titleAttrs[.kern] != nil)
+            ? textRegionW
+            : naturalTitleW
+
+        return NowPlayingTitleMetrics(
+            totalWidth: totalWidth,
+            textX: textX,
+            textRegionW: textRegionW,
+            titleClipY: titleClipY,
+            titleClipH: titleClipH,
+            titleY: titleY,
+            titleLocalY: titleY - titleClipY,
+            titleLocalX: titleLocalX,
+            drawnTitle: drawnTitle,
+            titleAttrs: titleAttrs,
+            naturalTitleW: naturalTitleW,
+            visualTitleW: visualTitleW,
+            titleScroll: titleScroll,
+            karaokeProgress: karaokeProgress,
+            scrollStartTime: ctx.scrollStartTime,
+            freezeScroll: ctx.freezeScroll
+        )
     }
 
     /// 渲染正在播放组件；返回图像与是否为模板图（含彩色封面或自定义进度条颜色时为 false）。
@@ -1652,7 +2312,7 @@ enum ComponentRenderer {
             return (img, true)
         }
 
-        let title = sample.title
+        let title = resolvedNowPlayingText(sample: sample, lyric: ctx.lyric)
 
         // 封面槽位：有封面时占位；无封面时按设置显示默认图或收起该位置
         let showProgress = settings.nowPlayingShowProgress
@@ -1779,7 +2439,7 @@ enum ComponentRenderer {
         case .white: barColor = .white
         case .custom: barColor = NSColor(hex: settings.nowPlayingProgressCustomColor) ?? .controlAccentColor
         }
-        let forceColor = showProgress && settings.nowPlayingProgressColor != .accent
+        let forceColor = showProgress && !ctx.omitProgress && settings.nowPlayingProgressColor != .accent
 
         let isTemplate = !hasArtwork && !forceColor
         let img = makeBitmapImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), isTemplate: isTemplate) {
@@ -1791,37 +2451,172 @@ enum ComponentRenderer {
                 drawNowPlayingPlaceholderArtwork(at: NSPoint(x: 0, y: artY), size: artSize, color: textColor)
             }
 
-            // 上栏：歌名（超长时滚动）
-            if titleScroll {
+            // 上栏：歌名 / 歌词（omitTitle == true 时交由 NowPlayingMarqueeView CALayer 叠加绘制）
+            if !ctx.omitTitle {
+                let clipInset: CGFloat = 1.5
+                let titleClipY: CGFloat = settings.nowPlayingProgressPos == .bottom ? max(0, rowH - clipInset) : 0
+                let titleClipH: CGFloat = max(0, menuBarHeight - titleClipY - (settings.nowPlayingProgressPos == .top ? max(0, rowH - clipInset) : 0))
+                let karaokeProgress: Double? = (ctx.lyric != nil && !drawnTitle.isEmpty)
+                    ? ctx.lyricProgress.map { min(max($0, 0), 1) }
+                    : nil
+                let visualTitleW = (!titleScroll && settings.nowPlayingTextAlign == .justified && titleAttrs[.kern] != nil)
+                    ? textRegionW
+                    : naturalTitleW
+
+                let drawX: CGFloat
+                if titleScroll {
+                    let gap: CGFloat = 24
+                    let cycle = naturalTitleW + gap
+                    let offset: CGFloat
+                    if ctx.freezeScroll {
+                        offset = 0
+                    } else if let p = karaokeProgress {
+                        // 匀速滚动：on-screen 擦除前沿严格等于 textRegionW * p，句中无突启突停拐点
+                        let clamped = CGFloat(min(max(p, 0), 1))
+                        let maxOffset = max(0, visualTitleW - textRegionW)
+                        offset = maxOffset * clamped
+                    } else if let start = ctx.scrollStartTime {
+                        // 新歌词/歌名出现后短暂停留 0.6s，再从头开始滚动
+                        let elapsed = max(0, CFAbsoluteTimeGetCurrent() - start - 0.6)
+                        offset = (CGFloat(elapsed) * 18).truncatingRemainder(dividingBy: cycle)
+                    } else {
+                        offset = (CGFloat(CFAbsoluteTimeGetCurrent()) * 18).truncatingRemainder(dividingBy: cycle)
+                    }
+                    drawX = textX - offset
+                } else {
+                    drawX = titleX
+                }
+
                 NSGraphicsContext.saveGraphicsState()
-                NSBezierPath(rect: NSRect(x: textX, y: 0, width: textRegionW, height: menuBarHeight)).addClip()
-                let gap: CGFloat = 24
-                let cycle = naturalTitleW + gap
-                let offset = ctx.freezeScroll ? 0 : (CGFloat(CFAbsoluteTimeGetCurrent()) * 18).truncatingRemainder(dividingBy: cycle)
-                (drawnTitle as NSString).draw(at: NSPoint(x: textX - offset, y: titleY), withAttributes: titleAttrs)
+                NSBezierPath(rect: NSRect(x: textX, y: titleClipY, width: textRegionW, height: titleClipH)).addClip()
+                if let p = karaokeProgress {
+                    // 底层：未唱部分半透明（小字号笔画较细，0.5 保证可读性同时与 1.0 已唱部分拉开对比）
+                    var dimAttrs = titleAttrs
+                    dimAttrs[.foregroundColor] = NSColor.controlTextColor.withAlphaComponent(0.5)
+                    (drawnTitle as NSString).draw(at: NSPoint(x: drawX, y: titleY), withAttributes: dimAttrs)
+
+                    // 顶层：已唱部分按进度裁剪为 100% 实色
+                    let litW = visualTitleW * CGFloat(p)
+                    if litW > 0.5 {
+                        NSGraphicsContext.saveGraphicsState()
+                        NSBezierPath(rect: NSRect(x: drawX, y: titleClipY, width: litW, height: titleClipH)).addClip()
+                        (drawnTitle as NSString).draw(at: NSPoint(x: drawX, y: titleY), withAttributes: titleAttrs)
+                        NSGraphicsContext.restoreGraphicsState()
+                    }
+                } else {
+                    (drawnTitle as NSString).draw(at: NSPoint(x: drawX, y: titleY), withAttributes: titleAttrs)
+                }
                 NSGraphicsContext.restoreGraphicsState()
-            } else {
-                (drawnTitle as NSString).draw(at: NSPoint(x: titleX, y: titleY), withAttributes: titleAttrs)
             }
 
-            // 进度行：时间数字 + 进度条（布局二种切换）
-            if !leftStr.isEmpty {
-                (leftStr as NSString).draw(at: NSPoint(x: textX, y: timeY), withAttributes: timeAttrs)
-            }
-            if !rightStr.isEmpty {
-                (rightStr as NSString).draw(at: NSPoint(x: rightX, y: timeY), withAttributes: timeAttrs)
-            }
-            if showProgress {
-                let progress = sample.extrapolatedProgress()
-                textColor.withAlphaComponent(0.3).setFill()
-                NSBezierPath(rect: NSRect(x: barX, y: barY, width: barW, height: progressH)).fill()
-                if progress > 0.01 {
-                    barColor.setFill()
-                    NSBezierPath(rect: NSRect(x: barX, y: barY, width: barW * CGFloat(progress), height: progressH)).fill()
+            // 进度行：时间数字 + 进度条（omitProgress == true 时交由 NowPlayingProgressView CALayer 叠加绘制）
+            if !ctx.omitProgress {
+                if !leftStr.isEmpty {
+                    (leftStr as NSString).draw(at: NSPoint(x: textX, y: timeY), withAttributes: timeAttrs)
+                }
+                if !rightStr.isEmpty {
+                    (rightStr as NSString).draw(at: NSPoint(x: rightX, y: timeY), withAttributes: timeAttrs)
+                }
+                if showProgress {
+                    let progress = sample.extrapolatedProgress()
+                    NSColor.controlTextColor.withAlphaComponent(0.3).setFill()
+                    NSBezierPath(rect: NSRect(x: barX, y: barY, width: barW, height: progressH)).fill()
+                    if progress > 0.01 {
+                        barColor.setFill()
+                        NSBezierPath(rect: NSRect(x: barX, y: barY, width: barW * CGFloat(progress), height: progressH)).fill()
+                    }
                 }
             }
         }
         return (img, isTemplate)
+    }
+
+    /// 计算正在播放组件下栏进度条与时间的布局度量（仅播放中且需要显示进度条或时间时返回非 nil）。
+    static func nowPlayingProgressMetrics(ctx: NowPlayingContext, menuBarHeight: CGFloat) -> NowPlayingProgressMetrics? {
+        guard let sample = ctx.sample, sample.isPlaying else { return nil }
+        let settings = Settings.shared
+        let showProgress = settings.nowPlayingShowProgress
+        guard showProgress else { return nil }
+
+        let font = settings.resolvedNowPlayingFont
+        let textColor = NSColor.labelColor
+        let artSlotOn = settings.nowPlayingShowArtwork
+        let hasArtwork = artSlotOn && sample.artwork != nil
+        let artFallback = settings.nowPlayingArtworkFallback
+        let showArtSlot = artSlotOn && (hasArtwork || artFallback == .placeholder)
+        let artSize: CGFloat = showArtSlot ? CGFloat(nowPlayingArtworkSize) : 0
+        let artGap: CGFloat = showArtSlot ? 3 : 0
+        let textRegionW = settings.nowPlayingTextWidth
+        let textX = artSize + artGap
+
+        let timeFont = NSFont.monospacedDigitSystemFont(ofSize: min(9, max(6, font.pointSize - 2)), weight: .regular)
+        let timeAttrs: [NSAttributedString.Key: Any] = [.font: timeFont, .foregroundColor: textColor]
+        let timeProbeH = ("0:00" as NSString).size(withAttributes: timeAttrs).height
+
+        let leftMode: NowPlayingTimeMode = settings.nowPlayingLeftTime
+        let rightMode: NowPlayingTimeMode = settings.nowPlayingRightTime
+        let hasLeft = leftMode == .elapsed || (leftMode == .duration && sample.duration > 0) || (leftMode == .remaining && sample.duration > 0)
+        let hasRight = rightMode == .elapsed || (rightMode == .duration && sample.duration > 0) || (rightMode == .remaining && sample.duration > 0)
+        let timesVisible = hasLeft || hasRight
+
+        let layout = settings.nowPlayingProgressLayout
+        let timeGapToBar: CGFloat = 0.5
+        let barBottomPad: CGFloat = 0.5
+        let progressH: CGFloat = layout == .above ? 1 : nowPlayingProgressHeight
+
+        let rowH: CGFloat
+        if layout == .above && timesVisible {
+            rowH = timeProbeH + timeGapToBar + progressH + barBottomPad
+        } else if timesVisible {
+            rowH = max(timeProbeH + 2, progressH + 1.5)
+        } else {
+            rowH = progressH + 1.5
+        }
+        let rowY: CGFloat = settings.nowPlayingProgressPos == .top ? menuBarHeight - rowH : 0
+
+        var barX = textX
+        var barW = textRegionW
+        let barY: CGFloat
+        let timeY: CGFloat
+        var rightSlotX = textX + textRegionW
+        if layout == .above {
+            barY = rowY + barBottomPad
+            timeY = barY + progressH + timeGapToBar
+        } else {
+            barY = rowY + (rowH - progressH) / 2
+            timeY = rowY + (rowH - timeProbeH) / 2
+            let anchorTimeStr = formatNowPlayingTime(sample.duration > 0 ? sample.duration : sample.extrapolatedElapsed())
+            let anchorW = (anchorTimeStr as NSString).size(withAttributes: timeAttrs).width
+            let minusW = ("-" as NSString).size(withAttributes: timeAttrs).width
+            let leftSlotW = hasLeft ? anchorW : 0
+            let rightSlotW = hasRight ? (rightMode == .remaining ? anchorW + minusW : anchorW) : 0
+            let timeGap: CGFloat = 3
+            if hasLeft {
+                barX += leftSlotW + timeGap
+                barW -= leftSlotW + timeGap
+            }
+            if hasRight { barW -= rightSlotW + timeGap }
+            barW = max(6, barW)
+            rightSlotX = textX + textRegionW - rightSlotW
+        }
+
+        return NowPlayingProgressMetrics(
+            textX: textX,
+            textRegionW: textRegionW,
+            showProgress: showProgress,
+            barX: barX,
+            barY: barY,
+            barW: barW,
+            progressH: progressH,
+            timeY: timeY,
+            timeFont: timeFont,
+            leftMode: leftMode,
+            rightMode: rightMode,
+            rightSlotX: rightSlotX,
+            isAboveLayout: layout == .above,
+            barColorMode: settings.nowPlayingProgressColor,
+            barCustomColorHex: settings.nowPlayingProgressCustomColor
+        )
     }
 
     // MARK: - Audio Visualizer
@@ -1915,7 +2710,7 @@ enum ComponentRenderer {
     }
 
     /// 把秒数格式化为 m:ss
-    private static func formatNowPlayingTime(_ interval: TimeInterval) -> String {
+    static func formatNowPlayingTime(_ interval: TimeInterval) -> String {
         let s = max(0, Int(interval.rounded()))
         return String(format: "%d:%02d", s / 60, s % 60)
     }

@@ -37,6 +37,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private var blinkTimer: Timer?
     private var scrollTimer: Timer?
+    private var scrollTimerInterval: Double = 0
     private var upPhase: Double = 0
     private var downPhase: Double = 0
     private var lastUploadSpeed: Double = 0
@@ -86,6 +87,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var lastBackingScale: CGFloat = 0
     private var lastAppearanceName: NSAppearance.Name?
 
+    // Power animation
+    private var powerAnimTimer: Timer?
+    private var powerAnimPhase: Int = 0
+
     // Clock
     private let clockFormatter = ClockFormatter()
     private var clockTickCount: Int = 0
@@ -114,6 +119,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // Now Playing
     private var latestNowPlayingSample: NowPlayingSample?
+    private var lyricsStore = LyricsStore()
+    private var nextLyricWork: DispatchWorkItem?
 
     // Audio Visualizer
     private var audioTapManager: AudioTapManager?
@@ -123,14 +130,26 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var visualizerInterval: Double = 0
     private var audioVisualizerInLowPower: Bool = false
     private var audioSilentSince: CFAbsoluteTime = 0
+    private var audioPausedForSilence: Bool = false
+    private var audioSilencePauseRequireSound: Bool = false
+    private var audioSilencePauseSuppressedUntil: CFAbsoluteTime = 0
+    private var isScreenLocked: Bool = false
+    private var isSystemSleeping: Bool = false
+    private static let audioSilencePauseDelay: Double = 15.0
     private var lastVisualizerValues: [Float] = []
     private var lastAudioVisualizerVisible: Bool?
 
     // GPU CALayer 原生覆盖视图：
     // 1. CoreGridView 提供 0.25s easeOut 过渡动画，更新不触发 button.image 重绘
     // 2. SpectrumView 走 GPU CALayer 合成，60fps 更新不触发 NSStatusItem _updateReplicants 快照风暴
+    // 3. NowPlayingMarqueeView 走 GPU CALayer 滚动与卡拉 OK 擦除，不再触发全栏快照
+    // 4. NowPlayingProgressView 走 GPU CALayer 进度条与时间文字，不再每 0.5s~1s 触发全栏快照
+    // 5. NetworkBlinkOverlayView 走 GPU CALayer 闪烁符号，不再在流量波动时频繁触发全栏快照
     private let coreGridView = CoreGridView()
     private let spectrumView = SpectrumView()
+    private let nowPlayingMarqueeView = NowPlayingMarqueeView()
+    private let nowPlayingProgressView = NowPlayingProgressView()
+    private let networkBlinkOverlayView = NetworkBlinkOverlayView()
     private var coreGridBlocks: [BlockLayout] = []
     private var coreGridWidth: CGFloat = 0
     private var coreGridIsGradient: Bool = false
@@ -139,6 +158,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var spectrumConfigKey: String = ""
     private var lastCombinedCoreGridOffset: CGFloat?
     private var lastCombinedSpectrumOffset: CGFloat?
+    private var lastCombinedNowPlayingOffset: CGFloat?
+    private var lastCombinedNetworkOffset: CGFloat?
+    private var lastNetworkLockDX: CGFloat = 0
+    private var lastNetworkSymbolMetrics: ComponentRenderer.NetworkSymbolSlotMetrics?
+    private var lastNowPlayingLockDX: CGFloat = 0
+    private var lastNowPlayingMetrics: ComponentRenderer.NowPlayingTitleMetrics?
+    private var lastNowPlayingProgressMetrics: ComponentRenderer.NowPlayingProgressMetrics?
+    private var lastNowPlayingIsKaraoke: Bool = false
+    private var lastNowPlayingRenderedKey: String = ""
     private var lastCombinedImageWidth: CGFloat = 0
     private var isShutDown: Bool = false
 
@@ -171,6 +199,22 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             self, selector: #selector(screenParametersDidChange),
             name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(screenDidLock),
+            name: NSNotification.Name("com.apple.screenIsLocked"), object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(screenDidUnlock),
+            name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(systemWillSleep),
+            name: NSWorkspace.willSleepNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(systemDidWake),
+            name: NSWorkspace.didWakeNotification, object: nil
+        )
 
         setupPowerSourceNotification()
     }
@@ -182,8 +226,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         blinkTimer?.invalidate(); blinkTimer = nil
         scrollTimer?.invalidate(); scrollTimer = nil
         nowPlayingHideWork?.cancel(); nowPlayingHideWork = nil
+        nextLyricWork?.cancel(); nextLyricWork = nil
+        LyricsWebSocketServer.shared.onCommand = nil
+        LyricsWebSocketServer.shared.stop()
         wifiConnectingTimer?.invalidate(); wifiConnectingTimer = nil
         wifiGraceRecheckWork?.cancel(); wifiGraceRecheckWork = nil
+        powerAnimTimer?.invalidate(); powerAnimTimer = nil
         stopVisualizerTimer()
         audioTapManager?.stop()
         proxyMonitor?.stop()
@@ -192,6 +240,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if let token = imeObserver { IMEMonitor.removeObserver(token); imeObserver = nil }
         NowPlayingMonitor.stop()
         NotificationCenter.default.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         if let src = powerSourceRunLoop {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .defaultMode)
             powerSourceRunLoop = nil
@@ -249,8 +299,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func removeAllStatusItems() {
         coreGridView.removeFromSuperview()
         spectrumView.removeFromSuperview()
+        nowPlayingMarqueeView.removeFromSuperview()
+        nowPlayingProgressView.removeFromSuperview()
+        networkBlinkOverlayView.removeFromSuperview()
         lastCombinedCoreGridOffset = nil
         lastCombinedSpectrumOffset = nil
+        lastCombinedNowPlayingOffset = nil
+        lastCombinedNetworkOffset = nil
         for item in [mainStatusItem, networkStatusItem, cpuStatusItem, powerStatusItem,
                      clockStatusItem, wifiStatusItem, volumeStatusItem, proxyStatusItem, imeStatusItem, audioVisualizerStatusItem, nowPlayingStatusItem] {
             if let item = item { NSStatusBar.system.removeStatusItem(item) }
@@ -398,6 +453,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             guard let self = self else { return }
             self.latestVolumeSample = sample
             self.volumeHasDevice = (sample != nil)
+            if self.lastShowVolume != self.volumeVisible {
+                self.lastShowVolume = self.volumeVisible
+                self.rebuildStatusItems()
+            }
             self.markDirty("volume")
             self.renderStatusBar()
         }
@@ -510,10 +569,50 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         nowPlayingHideWork?.cancel()
         nowPlayingHideWork = nil
 
+        let previous = latestNowPlayingSample
         let isPlaying = sample?.isPlaying == true
-        if isPlaying || latestNowPlayingSample == nil {
+        if isPlaying || previous == nil {
             latestNowPlayingSample = sample
+            let settings = Settings.shared
+            if settings.nowPlayingLyricsEnabled {
+                _ = lyricsStore.handleNowPlayingUpdate(sample)
+                LyricsWebSocketServer.shared.handleNowPlayingUpdate(sample, activeLyric: currentActiveLyric())
+                scheduleNextLyricTransition()
+            }
             lastNowPlayingProgressRender = CFAbsoluteTimeGetCurrent()
+
+            // 若底座位图（播放状态、封面、时长布局）未变化且 CALayer 覆盖视图已挂载，
+            // 直接在图层上更新进度条/标题，跳过 markDirty("nowPlaying") 与整栏快照重拍。
+            if let prev = previous,
+               let cur = sample,
+               prev.isPlaying,
+               cur.isPlaying,
+               nowPlayingVisible,
+               nowPlayingMarqueeView.superview != nil,
+               lastNowPlayingMetrics != nil,
+               (!settings.nowPlayingShowArtwork || prev.artwork === cur.artwork),
+               (!settings.nowPlayingShowProgress || (nowPlayingProgressView.superview != nil && lastNowPlayingProgressMetrics != nil)),
+               Int(prev.duration.rounded()) == Int(cur.duration.rounded()) {
+                if settings.nowPlayingShowProgress {
+                    nowPlayingProgressView.update(sample: cur)
+                }
+                let menuBarHeight = NSStatusBar.system.thickness
+                let ctx = makeNowPlayingContext(omitTitle: true, omitProgress: true)
+                let expectedText = ComponentRenderer.resolvedNowPlayingText(sample: cur, lyric: ctx.lyric)
+                let expectedKaraoke = (ctx.lyric != nil && ctx.lyricProgress != nil)
+                if expectedText != lastNowPlayingRenderedKey || expectedKaraoke != lastNowPlayingIsKaraoke {
+                    if let metrics = ComponentRenderer.nowPlayingTitleMetrics(ctx: ctx, menuBarHeight: menuBarHeight) {
+                        let isKaraoke = (ctx.lyric != nil && metrics.karaokeProgress != nil)
+                        lastNowPlayingMetrics = metrics
+                        lastNowPlayingIsKaraoke = isKaraoke
+                        lastNowPlayingRenderedKey = expectedText
+                        nowPlayingMarqueeView.configure(metrics: metrics, isKaraoke: isKaraoke)
+                    }
+                    updateScrollTimer()
+                }
+                return
+            }
+
             markDirty("nowPlaying")
             renderStatusBar()
             return
@@ -524,6 +623,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             guard let self = self else { return }
             self.nowPlayingHideWork = nil
             self.latestNowPlayingSample = pending
+            if Settings.shared.nowPlayingLyricsEnabled {
+                _ = self.lyricsStore.handleNowPlayingUpdate(pending)
+                LyricsWebSocketServer.shared.handleNowPlayingUpdate(pending, activeLyric: self.currentActiveLyric())
+                self.scheduleNextLyricTransition()
+            }
             self.markDirty("nowPlaying")
             self.renderStatusBar()
         }
@@ -537,12 +641,82 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             NowPlayingMonitor.stop()
             nowPlayingHideWork?.cancel()
             nowPlayingHideWork = nil
+            nextLyricWork?.cancel()
+            nextLyricWork = nil
+            lyricsStore.clear()
+            LyricsWebSocketServer.shared.onCommand = nil
+            LyricsWebSocketServer.shared.stop()
             latestNowPlayingSample = nil
             return
         }
+        setupLyricsServerIfNeeded()
         NowPlayingMonitor.start { [weak self] sample in
             self?.applyNowPlayingSample(sample)
         }
+    }
+
+    private func setupLyricsServerIfNeeded() {
+        let settings = Settings.shared
+        guard settings.showNowPlaying, settings.nowPlayingLyricsEnabled else {
+            nextLyricWork?.cancel()
+            nextLyricWork = nil
+            lyricsStore.clear()
+            LyricsWebSocketServer.shared.onCommand = nil
+            if LyricsWebSocketServer.shared.status != .stopped {
+                LyricsWebSocketServer.shared.stop()
+            }
+            return
+        }
+        LyricsWebSocketServer.shared.onCommand = { [weak self] cmd in
+            self?.handleLyricsCommand(cmd)
+        }
+        LyricsWebSocketServer.shared.handleNowPlayingUpdate(latestNowPlayingSample, activeLyric: currentActiveLyric())
+        LyricsWebSocketServer.shared.start(port: settings.nowPlayingLyricsPort)
+        scheduleNextLyricTransition()
+    }
+
+    private func handleLyricsCommand(_ command: LyricsWebSocketServer.IncomingCommand) {
+        guard Settings.shared.showNowPlaying, Settings.shared.nowPlayingLyricsEnabled else { return }
+        switch command {
+        case .setLyric(let text, let title, let progress, let elapsed, let duration):
+            lyricsStore.setSingleLine(text, title: title, progress: progress, elapsed: elapsed, duration: duration)
+        case .setLRC(let lines, let offsetMs, let title):
+            lyricsStore.setLRC(lines, offsetMs: offsetMs, title: title)
+        case .clear:
+            lyricsStore.clear()
+        }
+        scheduleNextLyricTransition()
+        markDirty("nowPlaying")
+        renderStatusBar()
+    }
+
+    private func currentActiveLyricState() -> ActiveLyric? {
+        guard Settings.shared.nowPlayingLyricsEnabled else { return nil }
+        return lyricsStore.activeLyricState(for: latestNowPlayingSample)
+    }
+
+    private func currentActiveLyric() -> String? {
+        currentActiveLyricState()?.text
+    }
+
+    /// 精确调度下一次 LRC 歌词切换（无歌词/暂停/未启用时不占任何定时器）
+    private func scheduleNextLyricTransition() {
+        nextLyricWork?.cancel()
+        nextLyricWork = nil
+        guard Settings.shared.showNowPlaying,
+              Settings.shared.nowPlayingLyricsEnabled,
+              let delay = lyricsStore.delayUntilNextLRCLine(for: latestNowPlayingSample) else {
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isShutDown else { return }
+            self.nextLyricWork = nil
+            self.markDirty("nowPlaying")
+            self.renderStatusBar()
+            self.scheduleNextLyricTransition()
+        }
+        nextLyricWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
 
@@ -575,8 +749,38 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         displayPowerCharging = sample.isCharging
         displayPowerAdapterConnected = sample.isAdapterConnected
         displayPowerPercentage = sample.percentage
+        updatePowerAnimTimer()
         markDirty("power")
         renderStatusBar()
+    }
+
+    private func updatePowerAnimTimer() {
+        let settings = Settings.shared
+        let shouldAnimate = !isShutDown
+            && !isScreenLocked
+            && !isSystemSleeping
+            && powerVisible
+            && displayPowerCharging
+            && settings.powerPercentStyle == .batteryIcon
+            && settings.chargingAnimationStyle != .none
+
+        if shouldAnimate {
+            if powerAnimTimer == nil {
+                let t = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
+                    guard let self, !self.isShutDown else { return }
+                    self.powerAnimPhase = (self.powerAnimPhase + 1) % 12
+                    self.markDirty("power")
+                    self.renderStatusBar()
+                }
+                t.tolerance = 0.08
+                RunLoop.main.add(t, forMode: .common)
+                powerAnimTimer = t
+            }
+        } else {
+            powerAnimTimer?.invalidate()
+            powerAnimTimer = nil
+            powerAnimPhase = 0
+        }
     }
 
     @objc private func powerStateDidChange() {
@@ -762,6 +966,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 displayPowerPercentage = sample.percentage
                 displayPowerCharging = sample.isCharging
                 displayPowerAdapterConnected = sample.isAdapterConnected
+                updatePowerAnimTimer()
                 updatePower = true
             }
         }
@@ -796,18 +1001,23 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
         }
 
-        // Now Playing：helper 推送状态更新；播放中按需推进进度条/时间（非滚动模式无需 4Hz 狂刷）
+        // Now Playing：helper 推送状态更新；播放中优先通过 CALayer 推进进度条/时间（零 button.image 重绘）
         var updateNowPlaying = false
         if settings.showNowPlaying,
            nowPlayingVisible,
-           (latestNowPlayingSample?.isPlaying ?? false) {
+           let sample = latestNowPlayingSample,
+           sample.isPlaying {
             let now = CFAbsoluteTimeGetCurrent()
             let hasTimes = settings.nowPlayingShowProgress &&
                 (settings.nowPlayingLeftTime != .hidden || settings.nowPlayingRightTime != .hidden)
             let minInterval: TimeInterval = hasTimes ? 0.5 : 1.0
             if now - lastNowPlayingProgressRender >= minInterval {
                 lastNowPlayingProgressRender = now
-                updateNowPlaying = true
+                if nowPlayingProgressView.superview != nil && lastNowPlayingProgressMetrics != nil {
+                    nowPlayingProgressView.update(sample: sample)
+                } else {
+                    updateNowPlaying = true
+                }
             }
         }
 
@@ -897,6 +1107,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             smoothDownFreq = 0
             downPhase = .nan
         }
+        // 优先走 GPU CALayer 覆盖层：只切换预光栅化符号位图，不触发 button.image 全栏快照
+        if networkBlinkOverlayView.superview != nil && lastNetworkSymbolMetrics != nil {
+            let state = resolveBlinkState()
+            networkBlinkOverlayView.setActive(up: state.upOn, down: state.downOn)
+            return
+        }
         // 仅在闪烁符号实际发生变化时才标脏并重绘，静止/无流量时零渲染开销
         let symbols = resolveSymbols()
         if lastRenderedSymbols?.up != symbols.up || lastRenderedSymbols?.down != symbols.down {
@@ -909,14 +1125,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         guard blinkTimer == nil else { return }
         upPhase = 0
         downPhase = 0
-        blinkTimer = Timer.scheduledTimer(
+        let t = Timer.scheduledTimer(
             timeInterval: Self.blinkTickInterval,
             target: self,
             selector: #selector(blinkTick),
             userInfo: nil,
             repeats: true
         )
-        RunLoop.current.add(blinkTimer!, forMode: .common)
+        t.tolerance = Self.blinkTickInterval * 0.1
+        blinkTimer = t
+        RunLoop.current.add(t, forMode: .common)
     }
 
     private func stopBlinkTimer() {
@@ -926,34 +1144,99 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Scrolling title
 
-    /// 超长歌名滚动模式下的驱动定时器：以 30fps 重绘，画面随绝对时间平滑移动。
+    /// 超长歌名滚动 / 歌词卡拉 OK 擦除填充驱动定时器：GPU CALayer 驱动，统一 30fps 平滑更新。
     private static let scrollTickInterval: Double = 1.0 / 30.0
+    private static let karaokeTickInterval: Double = 1.0 / 30.0
 
     @objc private func scrollTick() {
-        markDirty("nowPlaying")
-        renderStatusBar()
+        // 优先走 GPU CALayer 覆盖层：只更新 layer 坐标与 mask 宽度，彻底避免 button.image 快照风暴
+        guard nowPlayingMarqueeView.superview != nil,
+              nowPlayingVisible,
+              let sample = latestNowPlayingSample,
+              sample.isPlaying else {
+            return
+        }
+        let settings = Settings.shared
+        let activeLyric: ActiveLyric? = settings.nowPlayingLyricsEnabled
+            ? lyricsStore.resolveAndCommitLyricState(for: sample)
+            : nil
+        let isKaraoke = settings.nowPlayingLyricsEnabled && settings.nowPlayingLyricsKaraoke && activeLyric?.text != nil
+        let expectedText = ComponentRenderer.resolvedNowPlayingText(sample: sample, lyric: activeLyric?.text)
+
+        if let m = lastNowPlayingMetrics, expectedText == lastNowPlayingRenderedKey, isKaraoke == lastNowPlayingIsKaraoke {
+            let progress: Double? = isKaraoke ? activeLyric?.progress : nil
+            let offset = NowPlayingMarqueeView.computeScrollOffset(
+                metrics: m,
+                isKaraoke: isKaraoke,
+                karaokeProgress: progress
+            )
+            nowPlayingMarqueeView.updateMotion(offset: offset, karaokeProgress: progress)
+        } else {
+            // 歌词切换或模式变化：仅重光栅化文字 CALayer，仍不重绘整张 button.image
+            let menuBarHeight = NSStatusBar.system.thickness
+            let ctx = makeNowPlayingContext(omitTitle: true)
+            if let metrics = ComponentRenderer.nowPlayingTitleMetrics(ctx: ctx, menuBarHeight: menuBarHeight) {
+                lastNowPlayingMetrics = metrics
+                lastNowPlayingIsKaraoke = (ctx.lyric != nil && metrics.karaokeProgress != nil)
+                lastNowPlayingRenderedKey = expectedText
+                nowPlayingMarqueeView.configure(metrics: metrics, isKaraoke: lastNowPlayingIsKaraoke)
+            }
+        }
     }
 
     private func updateScrollTimer() {
-        let shouldRun = nowPlayingVisible
-            && ComponentRenderer.nowPlayingNeedsScroll(sample: latestNowPlayingSample)
-        if shouldRun {
-            guard scrollTimer == nil else { return }
-            scrollTimer = Timer.scheduledTimer(
-                timeInterval: Self.scrollTickInterval,
+        let activeLyric = currentActiveLyricState()
+        let needsScroll = nowPlayingVisible
+            && ComponentRenderer.nowPlayingNeedsScroll(sample: latestNowPlayingSample, lyric: activeLyric?.text)
+        let needsKaraoke = nowPlayingVisible
+            && Settings.shared.nowPlayingLyricsEnabled
+            && Settings.shared.nowPlayingLyricsKaraoke
+            && (latestNowPlayingSample?.isPlaying ?? false)
+            && (activeLyric?.isDynamicProgress == true)
+
+        let targetInterval: Double
+        if needsScroll {
+            targetInterval = Self.scrollTickInterval
+        } else if needsKaraoke {
+            targetInterval = Self.karaokeTickInterval
+        } else {
+            targetInterval = 0
+        }
+
+        if targetInterval > 0 {
+            if scrollTimer != nil && abs(scrollTimerInterval - targetInterval) < 1e-6 {
+                return
+            }
+            scrollTimer?.invalidate()
+            scrollTimerInterval = targetInterval
+            let t = Timer.scheduledTimer(
+                timeInterval: targetInterval,
                 target: self,
                 selector: #selector(scrollTick),
                 userInfo: nil,
                 repeats: true
             )
-            RunLoop.current.add(scrollTimer!, forMode: .common)
+            t.tolerance = targetInterval * 0.1
+            scrollTimer = t
+            RunLoop.current.add(t, forMode: .common)
         } else {
             scrollTimer?.invalidate()
             scrollTimer = nil
+            scrollTimerInterval = 0
         }
     }
 
     // MARK: - Rendering
+
+    private func resolveBlinkState() -> (upOn: Bool, downOn: Bool) {
+        let settings = Settings.shared
+        guard settings.blinkActive else { return (false, false) }
+        let speed = Double(max(1, settings.blinkSpeed))
+        let onFraction = Self.blinkTickInterval * speed
+        let upOn = upPhase.isNaN ? false : upPhase.truncatingRemainder(dividingBy: 1.0) < onFraction * smoothUpFreq
+        let downOn = downPhase.isNaN ? false : downPhase.truncatingRemainder(dividingBy: 1.0) < onFraction * smoothDownFreq
+        return (upOn, downOn)
+    }
 
     private func resolveSymbols() -> (up: String, down: String) {
         let settings = Settings.shared
@@ -961,10 +1244,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         guard settings.blinkActive else { return base }
 
-        let speed = Double(max(1, settings.blinkSpeed))
-        let onFraction = Self.blinkTickInterval * speed
-        let upOn = upPhase.isNaN ? false : upPhase.truncatingRemainder(dividingBy: 1.0) < onFraction * smoothUpFreq
-        let downOn = downPhase.isNaN ? false : downPhase.truncatingRemainder(dividingBy: 1.0) < onFraction * smoothDownFreq
+        let (upOn, downOn) = resolveBlinkState()
 
         // on = 亮（active flash），off = 正常静止状态
         let upSym: String
@@ -1016,7 +1296,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             percentage: displayPowerPercentage,
             charging: displayPowerCharging,
             adapterConnected: displayPowerAdapterConnected,
-            lowPowerMode: lowPowerModeOn
+            lowPowerMode: lowPowerModeOn,
+            chargingAnimPhase: powerAnimPhase
         )
     }
 
@@ -1036,19 +1317,48 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         ComponentRenderer.IMEContext(sample: latestIMESample, systemIcon: IMEMonitor.currentIconImage())
     }
 
-    private var nowPlayingContext: ComponentRenderer.NowPlayingContext {
-        ComponentRenderer.NowPlayingContext(sample: latestNowPlayingSample)
+    private func makeNowPlayingContext(omitTitle: Bool = false, omitProgress: Bool = false) -> ComponentRenderer.NowPlayingContext {
+        guard Settings.shared.nowPlayingLyricsEnabled else {
+            return ComponentRenderer.NowPlayingContext(sample: latestNowPlayingSample, omitTitle: omitTitle, omitProgress: omitProgress)
+        }
+        let active = lyricsStore.resolveAndCommitLyricState(for: latestNowPlayingSample)
+        let scrollStart: CFAbsoluteTime?
+        if let sample = latestNowPlayingSample, sample.isPlaying {
+            let displayed = ComponentRenderer.resolvedNowPlayingText(sample: sample, lyric: active?.text)
+            scrollStart = lyricsStore.recordDisplayedText(displayed)
+        } else {
+            scrollStart = nil
+        }
+        let progress: Double? = Settings.shared.nowPlayingLyricsKaraoke ? active?.progress : nil
+        return ComponentRenderer.NowPlayingContext(
+            sample: latestNowPlayingSample,
+            lyric: active?.text,
+            lyricProgress: progress,
+            scrollStartTime: scrollStart,
+            omitTitle: omitTitle,
+            omitProgress: omitProgress
+        )
     }
 
     private func renderNetworkImage(menuBarHeight: CGFloat) -> NSImage {
         let symbols = resolveSymbols()
         lastRenderedSymbols = symbols
+        let useBlinkOverlay = Settings.shared.blinkActive && Settings.shared.symbolStyle != .none
         let ctx = ComponentRenderer.NetworkContext(
             upSpeed: displayUploadSpeed,
             downSpeed: displayDownloadSpeed,
-            symbols: symbols
+            symbols: symbols,
+            omitSymbols: useBlinkOverlay
         )
-        return ComponentRenderer.renderNetwork(ctx: ctx, menuBarHeight: menuBarHeight)
+        let result = ComponentRenderer.renderNetworkWithMetrics(ctx: ctx, menuBarHeight: menuBarHeight)
+        if let metrics = result.metrics {
+            let state = resolveBlinkState()
+            lastNetworkSymbolMetrics = metrics
+            networkBlinkOverlayView.configure(metrics: metrics, upOn: state.upOn, downOn: state.downOn)
+        } else {
+            lastNetworkSymbolMetrics = nil
+        }
+        return result.image
     }
 
     private func renderCPUImage(menuBarHeight: CGFloat) -> (NSImage, Bool)? {
@@ -1098,7 +1408,32 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func renderNowPlayingImage(menuBarHeight: CGFloat) -> (NSImage, Bool) {
-        ComponentRenderer.renderNowPlaying(ctx: nowPlayingContext, menuBarHeight: menuBarHeight)
+        let ctx = makeNowPlayingContext(omitTitle: true, omitProgress: true)
+        if let sample = ctx.sample, sample.isPlaying {
+            if let metrics = ComponentRenderer.nowPlayingTitleMetrics(ctx: ctx, menuBarHeight: menuBarHeight) {
+                let isKaraoke = (ctx.lyric != nil && metrics.karaokeProgress != nil)
+                lastNowPlayingMetrics = metrics
+                lastNowPlayingIsKaraoke = isKaraoke
+                lastNowPlayingRenderedKey = ComponentRenderer.resolvedNowPlayingText(sample: sample, lyric: ctx.lyric)
+                nowPlayingMarqueeView.configure(metrics: metrics, isKaraoke: isKaraoke)
+            } else {
+                lastNowPlayingMetrics = nil
+                lastNowPlayingIsKaraoke = false
+                lastNowPlayingRenderedKey = ""
+            }
+            if let progressMetrics = ComponentRenderer.nowPlayingProgressMetrics(ctx: ctx, menuBarHeight: menuBarHeight) {
+                lastNowPlayingProgressMetrics = progressMetrics
+                nowPlayingProgressView.configure(metrics: progressMetrics, sample: sample)
+            } else {
+                lastNowPlayingProgressMetrics = nil
+            }
+        } else {
+            lastNowPlayingMetrics = nil
+            lastNowPlayingProgressMetrics = nil
+            lastNowPlayingIsKaraoke = false
+            lastNowPlayingRenderedKey = ""
+        }
+        return ComponentRenderer.renderNowPlaying(ctx: ctx, menuBarHeight: menuBarHeight)
     }
 
     // MARK: - CALayer Overlays (CoreGridView & SpectrumView)
@@ -1184,6 +1519,41 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    private func attachMarqueeOverlay(to button: NSStatusBarButton?, baseX: CGFloat, menuBarHeight: CGFloat) {
+        guard let button = button, let m = lastNowPlayingMetrics else {
+            nowPlayingMarqueeView.removeFromSuperview()
+            return
+        }
+        if nowPlayingMarqueeView.superview !== button {
+            nowPlayingMarqueeView.removeFromSuperview()
+            button.addSubview(nowPlayingMarqueeView)
+        }
+        let imgTopY = (button.bounds.height - menuBarHeight) / 2
+        let y = button.isFlipped
+            ? imgTopY + (menuBarHeight - m.titleClipY - m.titleClipH)
+            : imgTopY + m.titleClipY
+        let target = NSRect(x: round(baseX + m.textX), y: round(y), width: m.textRegionW, height: m.titleClipH)
+        if nowPlayingMarqueeView.frame != target {
+            nowPlayingMarqueeView.frame = target
+        }
+    }
+
+    private func attachProgressOverlay(to button: NSStatusBarButton?, baseX: CGFloat, menuBarHeight: CGFloat) {
+        guard let button = button, let m = lastNowPlayingProgressMetrics else {
+            nowPlayingProgressView.removeFromSuperview()
+            return
+        }
+        attachOverlay(nowPlayingProgressView, to: button, x: round(baseX + m.textX), width: m.textRegionW, height: menuBarHeight)
+    }
+
+    private func attachNetworkBlinkOverlay(to button: NSStatusBarButton?, baseX: CGFloat, menuBarHeight: CGFloat) {
+        guard let button = button, let m = lastNetworkSymbolMetrics else {
+            networkBlinkOverlayView.removeFromSuperview()
+            return
+        }
+        attachOverlay(networkBlinkOverlayView, to: button, x: round(baseX), width: m.totalWidth, height: menuBarHeight)
+    }
+
     private func repositionCombinedOverlays(menuBarHeight: CGFloat) {
         guard let button = mainStatusItem?.button else { return }
         let baseX = imageOriginX(in: button, imageWidth: lastCombinedImageWidth)
@@ -1196,6 +1566,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             attachOverlay(spectrumView, to: button, x: baseX + off, width: spectrumWidth, height: menuBarHeight)
         } else {
             spectrumView.removeFromSuperview()
+        }
+        if let off = lastCombinedNowPlayingOffset, lastNowPlayingMetrics != nil {
+            attachMarqueeOverlay(to: button, baseX: baseX + off + lastNowPlayingLockDX, menuBarHeight: menuBarHeight)
+        } else {
+            nowPlayingMarqueeView.removeFromSuperview()
+        }
+        if let off = lastCombinedNowPlayingOffset, lastNowPlayingProgressMetrics != nil {
+            attachProgressOverlay(to: button, baseX: baseX + off + lastNowPlayingLockDX, menuBarHeight: menuBarHeight)
+        } else {
+            nowPlayingProgressView.removeFromSuperview()
+        }
+        if let off = lastCombinedNetworkOffset, lastNetworkSymbolMetrics != nil {
+            attachNetworkBlinkOverlay(to: button, baseX: baseX + off + lastNetworkLockDX, menuBarHeight: menuBarHeight)
+        } else {
+            networkBlinkOverlayView.removeFromSuperview()
         }
     }
 
@@ -1217,11 +1602,26 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if settings.separateComponents {
             lastCombinedCoreGridOffset = nil
             lastCombinedSpectrumOffset = nil
+            lastCombinedNowPlayingOffset = nil
+            lastCombinedNetworkOffset = nil
 
-            if networkVisible && dirtyComponents.contains("network") {
-                let netImage = lockedImage(id: "network", image: renderNetworkImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
-                netImage.isTemplate = true
-                applyImage(netImage, to: networkStatusItem?.button)
+            if networkVisible, let button = networkStatusItem?.button {
+                if dirtyComponents.contains("network") {
+                    let rawNet = renderNetworkImage(menuBarHeight: menuBarHeight)
+                    let netImage = lockedImage(id: "network", image: rawNet, menuBarHeight: menuBarHeight)
+                    lastNetworkLockDX = max(0, netImage.size.width - rawNet.size.width)
+                    netImage.isTemplate = true
+                    applyImage(netImage, to: button)
+                }
+                if lastNetworkSymbolMetrics != nil {
+                    let imgW = button.image?.size.width ?? 0
+                    let baseX = imageOriginX(in: button, imageWidth: imgW) + lastNetworkLockDX
+                    attachNetworkBlinkOverlay(to: button, baseX: baseX, menuBarHeight: menuBarHeight)
+                } else {
+                    networkBlinkOverlayView.removeFromSuperview()
+                }
+            } else {
+                networkBlinkOverlayView.removeFromSuperview()
             }
 
             if showCPU {
@@ -1302,13 +1702,33 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 // 播放/空闲只切换可见性，不重建 status item（重建会让整条菜单栏闪没）
                 let visible = nowPlayingVisible
                 if item.isVisible != visible { item.isVisible = visible }
-                if visible && dirtyComponents.contains("nowPlaying") {
-                    let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
-                    let locked = lockNowPlayingImage(npImage, menuBarHeight: menuBarHeight)
-                    locked.isTemplate = isTemplate
-                    applyImage(locked, to: item.button)
-                } else if !visible && item.button?.image != nil {
-                    item.button?.image = nil
+                if visible, let button = item.button {
+                    if dirtyComponents.contains("nowPlaying") {
+                        let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
+                        let locked = lockNowPlayingImage(npImage, menuBarHeight: menuBarHeight)
+                        locked.isTemplate = isTemplate
+                        applyImage(locked, to: button)
+                    }
+                    if lastNowPlayingMetrics != nil {
+                        let imgW = button.image?.size.width ?? 0
+                        let baseX = imageOriginX(in: button, imageWidth: imgW) + lastNowPlayingLockDX
+                        attachMarqueeOverlay(to: button, baseX: baseX, menuBarHeight: menuBarHeight)
+                    } else {
+                        nowPlayingMarqueeView.removeFromSuperview()
+                    }
+                    if lastNowPlayingProgressMetrics != nil {
+                        let imgW = button.image?.size.width ?? 0
+                        let baseX = imageOriginX(in: button, imageWidth: imgW) + lastNowPlayingLockDX
+                        attachProgressOverlay(to: button, baseX: baseX, menuBarHeight: menuBarHeight)
+                    } else {
+                        nowPlayingProgressView.removeFromSuperview()
+                    }
+                } else {
+                    nowPlayingMarqueeView.removeFromSuperview()
+                    nowPlayingProgressView.removeFromSuperview()
+                    if !visible && item.button?.image != nil {
+                        item.button?.image = nil
+                    }
                 }
             }
             dirtyComponents.removeAll()
@@ -1332,9 +1752,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func lockNowPlayingImage(_ image: NSImage, menuBarHeight: CGFloat) -> NSImage {
         let s = Settings.shared
         if s.nowPlayingShowArtwork && s.nowPlayingArtworkFallback == .collapse {
+            lastNowPlayingLockDX = 0
             return image
         }
-        return lockedImage(id: "nowPlaying", image: image, menuBarHeight: menuBarHeight)
+        let locked = lockedImage(id: "nowPlaying", image: image, menuBarHeight: menuBarHeight)
+        lastNowPlayingLockDX = max(0, locked.size.width - image.size.width)
+        return locked
     }
 
     /// 把组件图像锁定到历史最大宽度，防止数字宽度变化导致菜单栏抽动。
@@ -1396,7 +1819,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             case "network":
                 guard networkVisible else { continue }
                 cachedOrRender(id) {
-                    let netImage = lockedImage(id: "network", image: renderNetworkImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
+                    let rawNet = renderNetworkImage(menuBarHeight: menuBarHeight)
+                    let netImage = lockedImage(id: "network", image: rawNet, menuBarHeight: menuBarHeight)
+                    lastNetworkLockDX = max(0, netImage.size.width - rawNet.size.width)
                     return (netImage, true)
                 }
             case "cpu":
@@ -1469,8 +1894,19 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         dirtyComponents.removeAll()
+        let hasNowPlaying = segments.contains { $0.id == "nowPlaying" }
+        let hasNetwork = segments.contains { $0.id == "network" }
         if !hasCoreGrid { coreGridView.removeFromSuperview(); lastCombinedCoreGridOffset = nil }
         if !hasSpectrum { spectrumView.removeFromSuperview(); lastCombinedSpectrumOffset = nil }
+        if !hasNowPlaying {
+            nowPlayingMarqueeView.removeFromSuperview()
+            nowPlayingProgressView.removeFromSuperview()
+            lastCombinedNowPlayingOffset = nil
+        }
+        if !hasNetwork {
+            networkBlinkOverlayView.removeFromSuperview()
+            lastCombinedNetworkOffset = nil
+        }
         guard !segments.isEmpty else { return }
 
         // 计算每个段的 x 偏移
@@ -1478,10 +1914,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         var x: CGFloat = 0
         var newCoreGridOffset: CGFloat?
         var newSpectrumOffset: CGFloat?
+        var newNowPlayingOffset: CGFloat?
+        var newNetworkOffset: CGFloat?
         for (i, seg) in segments.enumerated() {
             offsets.append(x)
             if seg.id == "cpu" && hasCoreGrid { newCoreGridOffset = x }
             if seg.id == "audioVisualizer" && hasSpectrum { newSpectrumOffset = x }
+            if seg.id == "nowPlaying" { newNowPlayingOffset = x }
+            if seg.id == "network" { newNetworkOffset = x }
             x += seg.width
             if i < segments.count - 1 {
                 x += sectionGap
@@ -1490,9 +1930,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let totalWidth = ceil(x)
         let offsetsChanged = newCoreGridOffset != lastCombinedCoreGridOffset
             || newSpectrumOffset != lastCombinedSpectrumOffset
+            || newNowPlayingOffset != lastCombinedNowPlayingOffset
+            || newNetworkOffset != lastCombinedNetworkOffset
             || abs(totalWidth - lastCombinedImageWidth) > 0.5
         lastCombinedCoreGridOffset = newCoreGridOffset
         lastCombinedSpectrumOffset = newSpectrumOffset
+        lastCombinedNowPlayingOffset = newNowPlayingOffset
+        lastCombinedNetworkOffset = newNetworkOffset
         lastCombinedImageWidth = totalWidth
 
         if anyReRendered || combinedNeedsComposite || offsetsChanged {
@@ -1618,6 +2062,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             stopBlinkTimer()
         }
 
+        updatePowerAnimTimer()
+
         if settings.showCPU {
             if settings.cpuDisplayMode == .coreGrid {
                 if previousPerCoreSnapshot == nil {
@@ -1678,6 +2124,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                     guard let self = self else { return }
                     self.latestVolumeSample = sample
                     self.volumeHasDevice = (sample != nil)
+                    if self.lastShowVolume != self.volumeVisible {
+                        self.lastShowVolume = self.volumeVisible
+                        self.rebuildStatusItems()
+                    }
                     self.markDirty("volume")
                     self.renderStatusBar()
                 }
@@ -1985,7 +2435,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                     if let ip = s.ipAddress { menu.addItem(disabledItem("IP:  \(ip)")) }
                     menu.addItem(disabledItem("Signal:  \(s.signalPercent)%  (\(s.rssi) dBm)"))
                     if let ch = s.channelInfo { menu.addItem(disabledItem("Channel:  \(ch)")) }
-                    if let sec = s.security { menu.addItem(disabledItem("Security:  \(sec)")) }
+                    if let sec = s.security ?? WiFiMonitor.currentSecurity() { menu.addItem(disabledItem("Security:  \(sec)")) }
                     menu.addItem(.separator())
                     menu.addItem(actionItem(L("Disconnect"), #selector(disconnectWiFi)))
                 }
@@ -1994,7 +2444,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 if let ip = s.ipAddress { menu.addItem(disabledItem("IP:  \(ip)")) }
                 menu.addItem(disabledItem("Signal:  \(s.signalPercent)%  (\(s.rssi) dBm)"))
                 if let ch = s.channelInfo { menu.addItem(disabledItem("Channel:  \(ch)")) }
-                if let sec = s.security { menu.addItem(disabledItem("Security:  \(sec)")) }
+                if let sec = s.security ?? WiFiMonitor.currentSecurity() { menu.addItem(disabledItem("Security:  \(sec)")) }
                 if s.txRate > 0 { menu.addItem(disabledItem(String(format: "Tx Rate:  %.0f Mbps", s.txRate))) }
                 menu.addItem(.separator())
                 menu.addItem(actionItem(L("Disconnect"), #selector(disconnectWiFi)))
@@ -2170,6 +2620,18 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(disabledItem("\(formatTime(elapsed))  /  \(formatTime(s.duration))"))
         }
         menu.addItem(disabledItem(s.isPlaying ? L("Playing") : L("Paused")))
+        if Settings.shared.nowPlayingLyricsEnabled {
+            switch LyricsWebSocketServer.shared.status {
+            case .listening(let port, let clients):
+                menu.addItem(disabledItem(String(format: L("Lyrics WS: 127.0.0.1:%d (%d connected)"), port, clients)))
+            case .starting(let port):
+                menu.addItem(disabledItem(String(format: L("Lyrics WS: starting on %d…"), port)))
+            case .failed(_, let message):
+                menu.addItem(disabledItem(String(format: L("Lyrics WS error: %@"), message)))
+            case .stopped:
+                menu.addItem(disabledItem(L("Lyrics WS: Stopped")))
+            }
+        }
         menu.addItem(.separator())
 
         // 播放控制：上一首 / 播放或暂停 / 下一首
@@ -2422,10 +2884,56 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Audio Visualizer
 
+    @objc private func screenDidLock() {
+        isScreenLocked = true
+        pauseAudioVisualizerForSystemState()
+        updatePowerAnimTimer()
+    }
+
+    @objc private func screenDidUnlock() {
+        isScreenLocked = false
+        resumeAudioVisualizerAfterSystemState()
+        updatePowerAnimTimer()
+    }
+
+    @objc private func systemWillSleep() {
+        isSystemSleeping = true
+        pauseAudioVisualizerForSystemState()
+        updatePowerAnimTimer()
+    }
+
+    @objc private func systemDidWake() {
+        isSystemSleeping = false
+        resumeAudioVisualizerAfterSystemState()
+        updatePowerAnimTimer()
+    }
+
+    private func pauseAudioVisualizerForSystemState() {
+        stopVisualizerTimer()
+        audioPausedForSilence = false
+        audioTapManager?.pause(monitorOutputActivity: false)
+    }
+
+    private func resumeAudioVisualizerAfterSystemState() {
+        guard !isShutDown, !isScreenLocked, !isSystemSleeping, audioVisualizerVisible else { return }
+        audioPausedForSilence = false
+        audioSilentSince = 0
+        audioSilencePauseRequireSound = false
+        audioSilencePauseSuppressedUntil = 0
+        setupAudioVisualizerIfNeeded()
+    }
+
     private func setupAudioVisualizerIfNeeded() {
         guard audioVisualizerVisible else {
+            audioPausedForSilence = false
             stopVisualizerTimer()
             audioTapManager?.stop()
+            return
+        }
+
+        if isScreenLocked || isSystemSleeping {
+            stopVisualizerTimer()
+            audioTapManager?.pause(monitorOutputActivity: false)
             return
         }
 
@@ -2434,14 +2942,35 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             manager.onSampleRateChange = { [weak self] rate in
                 self?.audioFFTAnalyzer.setSampleRate(rate)
             }
+            manager.onOutputActivityDetected = { [weak self] in
+                guard let self, !self.isShutDown, !self.isScreenLocked, !self.isSystemSleeping, self.audioVisualizerVisible else { return }
+                self.audioPausedForSilence = false
+                self.audioSilentSince = 0
+                self.audioSilencePauseRequireSound = false
+                self.audioSilencePauseSuppressedUntil = 0
+                self.startVisualizerTimer(lowPower: false)
+            }
+            manager.onSilencePauseAborted = { [weak self] in
+                guard let self, !self.isShutDown, !self.isScreenLocked, !self.isSystemSleeping, self.audioVisualizerVisible else { return }
+                self.audioPausedForSilence = false
+                // 仍有应用占用音频输出（如静音通话）：下次必须先检测到声音再尝试静音暂停，且至少间隔 60s
+                self.audioSilencePauseRequireSound = true
+                self.audioSilencePauseSuppressedUntil = CFAbsoluteTimeGetCurrent() + 60.0
+                self.startVisualizerTimer(lowPower: true)
+            }
             audioTapManager = manager
         }
 
-        if let manager = audioTapManager, !manager.isRunning {
-            manager.start()
+        if let manager = audioTapManager {
+            if manager.isPaused {
+                audioPausedForSilence = false
+                manager.resume()
+            } else if !manager.isRunning {
+                manager.start()
+            }
         }
 
-        startVisualizerTimer()
+        startVisualizerTimer(lowPower: audioVisualizerInLowPower)
     }
 
     private func startVisualizerTimer(lowPower: Bool = false) {
@@ -2493,8 +3022,21 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 // 连续静音超过 1s 且频段已归零：降频至 10Hz 探测，检测到声音立即恢复全速 FPS
                 startVisualizerTimer(lowPower: true)
             }
+            if !changed,
+               !audioPausedForSilence,
+               !audioSilencePauseRequireSound,
+               now >= audioSilencePauseSuppressedUntil,
+               now - audioSilentSince >= Self.audioSilencePauseDelay {
+                // 连续静音超过 15s：暂停 AudioTap 释放 PreventUserIdleSystemSleep 休眠断言
+                audioPausedForSilence = true
+                stopVisualizerTimer()
+                audioTapManager?.pause(monitorOutputActivity: true)
+                return
+            }
         } else {
             audioSilentSince = 0
+            audioSilencePauseRequireSound = false
+            audioSilencePauseSuppressedUntil = 0
             if audioVisualizerInLowPower {
                 startVisualizerTimer(lowPower: false)
             }

@@ -88,6 +88,29 @@ enum ChargingIconStyle: Int, CaseIterable {
     case plug = 2       // 插头侧视图
     case plugFront = 3  // 插头正面视图（Windows 风格）
     case none = 4       // 不显示充电图标
+    case chevrons = 5   // 双箭头能量流 ▸▸
+    case magSafe = 6    // MagSafe 磁吸头
+    case plus = 7       // 极简加号 +
+    case doubleBolt = 8 // 双闪电（快充风格）
+    case dot = 9        // 实心圆点 ●
+    case ring = 10      // 空心圆环 ◎
+    case usbc = 11      // USB-C 接口
+}
+
+/// 充电图标位置与融合方式
+enum ChargingIconPosition: Int, CaseIterable {
+    case trailing = 0        // 电池右侧（默认）
+    case leading = 1         // 电池左侧（对齐功率符号列）
+    case overlay = 2         // 电池内嵌反色（零额外宽度）
+    case replaceTerminal = 3 // 替代正极端子
+    case frameOnly = 4       // 仅外框变化（无独立图标）
+}
+
+/// 充电动效样式
+enum ChargingAnimationStyle: Int, CaseIterable {
+    case none = 0     // 无动画（默认，省电）
+    case shimmer = 1  // 流光扫过电池填充区
+    case flow = 2     // 图标相位流动/呼吸
 }
 
 /// 输入法菜单栏图标样式：与系统一致 或 我们自定义的缩写
@@ -222,7 +245,12 @@ final class Settings {
             "batteryRoundedCorners": false,
             "batteryEdgeStyle": BatteryEdgeStyle.straight.rawValue,
             "batteryColorWhenLow": true,
+            "batteryColorWhenCharging": false,
             "chargingIconStyle": ChargingIconStyle.bolt.rawValue,
+            "chargingIconPosition": ChargingIconPosition.trailing.rawValue,
+            "chargingDualState": false,
+            "chargingPowerScale": false,
+            "chargingAnimationStyle": ChargingAnimationStyle.none.rawValue,
             // Clock
             "showClock": false,
             "clockUse24Hour": DateFormatter.usesLocale24Hour,
@@ -305,6 +333,9 @@ final class Settings {
             "nowPlayingProgressColor": NowPlayingProgressColor.accent.rawValue,
             "nowPlayingProgressCustomColor": "#FF9F0A",
             "nowPlayingOverflow": NowPlayingOverflow.ellipsis.rawValue,
+            "nowPlayingLyricsEnabled": false,
+            "nowPlayingLyricsPort": 27699,
+            "nowPlayingLyricsKaraoke": true,
         ])
     }
 
@@ -602,9 +633,39 @@ final class Settings {
         set { defaults.set(newValue, forKey: "batteryColorWhenLow"); postChange() }
     }
 
+    /// 充电时电池填充显示绿色
+    var batteryColorWhenCharging: Bool {
+        get { defaults.bool(forKey: "batteryColorWhenCharging") }
+        set { defaults.set(newValue, forKey: "batteryColorWhenCharging"); postChange() }
+    }
+
     var chargingIconStyle: ChargingIconStyle {
         get { ChargingIconStyle(rawValue: defaults.integer(forKey: "chargingIconStyle")) ?? .bolt }
         set { defaults.set(newValue.rawValue, forKey: "chargingIconStyle"); postChange() }
+    }
+
+    /// 充电图标位置与融合方式
+    var chargingIconPosition: ChargingIconPosition {
+        get { ChargingIconPosition(rawValue: defaults.integer(forKey: "chargingIconPosition")) ?? .trailing }
+        set { defaults.set(newValue.rawValue, forKey: "chargingIconPosition"); postChange() }
+    }
+
+    /// 双态切换：已接电源但未充电（满电/限充）时自动显示插头/圆环
+    var chargingDualState: Bool {
+        get { defaults.bool(forKey: "chargingDualState") }
+        set { defaults.set(newValue, forKey: "chargingDualState"); postChange() }
+    }
+
+    /// 按充电功率分级（<10W 细/单，≥45W 粗/双）
+    var chargingPowerScale: Bool {
+        get { defaults.bool(forKey: "chargingPowerScale") }
+        set { defaults.set(newValue, forKey: "chargingPowerScale"); postChange() }
+    }
+
+    /// 充电动效样式
+    var chargingAnimationStyle: ChargingAnimationStyle {
+        get { ChargingAnimationStyle(rawValue: defaults.integer(forKey: "chargingAnimationStyle")) ?? .none }
+        set { defaults.set(newValue.rawValue, forKey: "chargingAnimationStyle"); postChange() }
     }
 
     // MARK: - Clock Settings
@@ -994,6 +1055,28 @@ final class Settings {
         get { NowPlayingOverflow(rawValue: defaults.integer(forKey: "nowPlayingOverflow")) ?? .ellipsis }
         set { defaults.set(newValue.rawValue, forKey: "nowPlayingOverflow"); postChange() }
     }
+    /// 是否启用本地 WebSocket 歌词服务（仅监听 127.0.0.1）
+    var nowPlayingLyricsEnabled: Bool {
+        get { defaults.bool(forKey: "nowPlayingLyricsEnabled") }
+        set { defaults.set(newValue, forKey: "nowPlayingLyricsEnabled"); postChange() }
+    }
+    /// 本地 WebSocket 歌词服务端口（1024...65535）
+    var nowPlayingLyricsPort: Int {
+        get {
+            let v = defaults.integer(forKey: "nowPlayingLyricsPort")
+            return (1024...65535).contains(v) ? v : 27699
+        }
+        set {
+            let clamped = max(1024, min(65535, newValue))
+            defaults.set(clamped, forKey: "nowPlayingLyricsPort")
+            postChange()
+        }
+    }
+    /// 歌词是否启用卡拉 OK 擦除填充进度效果
+    var nowPlayingLyricsKaraoke: Bool {
+        get { defaults.bool(forKey: "nowPlayingLyricsKaraoke") }
+        set { defaults.set(newValue, forKey: "nowPlayingLyricsKaraoke"); postChange() }
+    }
 
     // MARK: - Derived
 
@@ -1076,7 +1159,7 @@ final class Settings {
     }
 
     func restorePowerDefaults() {
-        for key in ["showPower", "powerUpdateInterval", "powerFontName", "powerFontSize", "powerDecimals", "powerIntDigits", "powerUnitFontSize", "powerPercentStyle", "powerMetric", "batteryShowTerminal", "batteryRoundedCorners", "batteryEdgeStyle", "batteryColorWhenLow", "chargingIconStyle", "powerLayoutStyle"] {
+        for key in ["showPower", "powerUpdateInterval", "powerFontName", "powerFontSize", "powerDecimals", "powerIntDigits", "powerUnitFontSize", "powerPercentStyle", "powerMetric", "batteryShowTerminal", "batteryRoundedCorners", "batteryEdgeStyle", "batteryColorWhenLow", "batteryColorWhenCharging", "chargingIconStyle", "chargingIconPosition", "chargingDualState", "chargingPowerScale", "chargingAnimationStyle", "powerLayoutStyle"] {
             defaults.removeObject(forKey: key)
         }
         postChange()
@@ -1125,7 +1208,7 @@ final class Settings {
     }
 
     func restoreNowPlayingDefaults() {
-        for key in ["showNowPlaying", "nowPlayingHideWhenIdle", "nowPlayingFontName", "nowPlayingFontSize", "nowPlayingShowArtwork", "nowPlayingArtworkFallback", "nowPlayingShowProgress", "nowPlayingTextWidth", "nowPlayingTextAlign", "nowPlayingLeftTime", "nowPlayingRightTime", "nowPlayingProgressPos", "nowPlayingProgressLayout", "nowPlayingProgressColor", "nowPlayingProgressCustomColor", "nowPlayingOverflow"] {
+        for key in ["showNowPlaying", "nowPlayingHideWhenIdle", "nowPlayingFontName", "nowPlayingFontSize", "nowPlayingShowArtwork", "nowPlayingArtworkFallback", "nowPlayingShowProgress", "nowPlayingTextWidth", "nowPlayingTextAlign", "nowPlayingLeftTime", "nowPlayingRightTime", "nowPlayingProgressPos", "nowPlayingProgressLayout", "nowPlayingProgressColor", "nowPlayingProgressCustomColor", "nowPlayingOverflow", "nowPlayingLyricsEnabled", "nowPlayingLyricsPort", "nowPlayingLyricsKaraoke"] {
             defaults.removeObject(forKey: key)
         }
         postChange()

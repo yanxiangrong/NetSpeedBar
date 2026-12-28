@@ -11,6 +11,12 @@ enum NowPlayingAdapter {
 
     private static let restartDelay: TimeInterval = 3
 
+    private static let isoFormatterFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
     private static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
@@ -51,6 +57,17 @@ enum NowPlayingAdapter {
     private static var state: [String: Any] = [:]
     private static var artworkImage: NSImage?
     private static var artworkKey: String?
+    private static var lastElapsedKey: String?
+    private static var lastElapsedAnchorTimestamp: CFAbsoluteTime = 0
+
+    // 播放时钟防抖锚点：Chrome 等播放器会周期性推送延迟 150~400ms 的 timestamp，
+    // 若直接覆盖锚点会导致进度与 LRC 卡拉 OK 在句中突然回退或前跳。
+    private static var stableClockTrackKey: String?
+    private static var stableClockRate: Double = 0
+    private static var stableClockTimestamp: CFAbsoluteTime = 0
+    private static var stableClockElapsed: Double = 0
+    private static var pendingDriftCount: Int = 0
+    private static var pendingDriftSign: Int = 0
 
     private static var helperPaths: (script: String, framework: String)? {
         guard let base = Bundle.main.resourceURL?.appendingPathComponent("mediaremote-adapter") else { return nil }
@@ -90,6 +107,14 @@ enum NowPlayingAdapter {
         state = [:]
         artworkImage = nil
         artworkKey = nil
+        lastElapsedKey = nil
+        lastElapsedAnchorTimestamp = 0
+        stableClockTrackKey = nil
+        stableClockRate = 0
+        stableClockTimestamp = 0
+        stableClockElapsed = 0
+        pendingDriftCount = 0
+        pendingDriftSign = 0
         stdoutHandle?.readabilityHandler = nil
         stdoutHandle = nil
         let p = process
@@ -102,7 +127,7 @@ enum NowPlayingAdapter {
     private static func spawn(paths: (script: String, framework: String), generation gen: Int) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        p.arguments = [paths.script, paths.framework, "stream", "--debounce=150"]
+        p.arguments = [paths.script, paths.framework, "stream", "--debounce=150", "--micros"]
         let out = Pipe()
         let err = Pipe()
         p.standardOutput = out
@@ -281,19 +306,44 @@ enum NowPlayingAdapter {
 
         let artist = state["artist"] as? String ?? ""
         let album = state["album"] as? String ?? ""
-        let duration = (state["duration"] as? NSNumber)?.doubleValue ?? 0
-        let elapsed = (state["elapsedTime"] as? NSNumber)?.doubleValue ?? 0
+        let duration: Double
+        if let dm = (state["durationMicros"] as? NSNumber)?.doubleValue {
+            duration = dm / 1_000_000.0
+        } else {
+            duration = (state["duration"] as? NSNumber)?.doubleValue ?? 0
+        }
+        let elapsed: Double
+        if let em = (state["elapsedTimeMicros"] as? NSNumber)?.doubleValue {
+            elapsed = em / 1_000_000.0
+        } else {
+            elapsed = (state["elapsedTime"] as? NSNumber)?.doubleValue ?? 0
+        }
         let isPlaying = jsonBool(state["playing"]) ?? false
         let rate = (state["playbackRate"] as? NSNumber)?.doubleValue ?? (isPlaying ? 1 : 0)
 
-        // timestamp 为 UTC ISO8601 字符串（兼容 epoch 数字），换算为 CFAbsoluteTime 供进度外推
+        // 优先使用 --micros 的微秒级 timestampEpochMicros；其次兼容 ISO8601（含小数秒）；
+        // 若均缺失，按 (title|elapsed|playing) 缓存锚点时间，避免无关 diff/封面解码把进度往回拽。
         let timestamp: CFAbsoluteTime
-        if let str = state["timestamp"] as? String, let date = isoFormatter.date(from: str) {
+        if let tm = (state["timestampEpochMicros"] as? NSNumber)?.doubleValue {
+            timestamp = (tm / 1_000_000.0) - 978307200.0
+            lastElapsedKey = nil
+        } else if let str = state["timestamp"] as? String,
+                  let date = isoFormatterFractional.date(from: str) ?? isoFormatter.date(from: str) {
             timestamp = date.timeIntervalSinceReferenceDate
+            lastElapsedKey = nil
         } else if let epoch = (state["timestamp"] as? NSNumber)?.doubleValue {
-            timestamp = epoch - 978307200
+            timestamp = epoch - 978307200.0
+            lastElapsedKey = nil
         } else {
-            timestamp = CFAbsoluteTimeGetCurrent()
+            let key = "\(title)|\(elapsed)|\(isPlaying ? 1 : 0)"
+            if key == lastElapsedKey, lastElapsedAnchorTimestamp > 0 {
+                timestamp = lastElapsedAnchorTimestamp
+            } else {
+                let now = CFAbsoluteTimeGetCurrent()
+                lastElapsedKey = key
+                lastElapsedAnchorTimestamp = now
+                timestamp = now
+            }
         }
 
         var pid: Int32 = 0
@@ -306,14 +356,68 @@ enum NowPlayingAdapter {
             ?? state["bundleIdentifier"] as? String
             ?? ""
 
+        let clockTrackKey = "\(title)|\(artist)|\(duration)"
+        let finalTimestamp: CFAbsoluteTime
+        let finalElapsed: Double
+        if isPlaying, rate > 0.01 {
+            if stableClockTrackKey == clockTrackKey, abs(stableClockRate - rate) < 0.01 {
+                let expected = stableClockElapsed + (timestamp - stableClockTimestamp) * rate
+                let err = elapsed - expected
+                if abs(err) >= 0.8 {
+                    // 真实 seek（>= 0.8s）：立即重建锚点
+                    stableClockTimestamp = timestamp
+                    stableClockElapsed = elapsed
+                    pendingDriftCount = 0
+                    pendingDriftSign = 0
+                } else if abs(err) >= 0.08 {
+                    let sign = err > 0 ? 1 : -1
+                    if sign == pendingDriftSign {
+                        pendingDriftCount += 1
+                    } else {
+                        pendingDriftSign = sign
+                        pendingDriftCount = 1
+                    }
+                    // 连续 3 次同向偏差才认为是真实漂移/缓冲卡顿，平滑修正 25%；单次尖峰直接忽略
+                    if pendingDriftCount >= 3 {
+                        let corrected = expected + err * 0.25
+                        stableClockTimestamp = timestamp
+                        stableClockElapsed = corrected
+                        pendingDriftCount = 0
+                        pendingDriftSign = 0
+                    }
+                } else {
+                    pendingDriftCount = 0
+                    pendingDriftSign = 0
+                }
+                finalTimestamp = stableClockTimestamp
+                finalElapsed = stableClockElapsed
+            } else {
+                stableClockTrackKey = clockTrackKey
+                stableClockRate = rate
+                stableClockTimestamp = timestamp
+                stableClockElapsed = elapsed
+                pendingDriftCount = 0
+                pendingDriftSign = 0
+                finalTimestamp = timestamp
+                finalElapsed = elapsed
+            }
+        } else {
+            stableClockTrackKey = nil
+            stableClockRate = 0
+            pendingDriftCount = 0
+            pendingDriftSign = 0
+            finalTimestamp = timestamp
+            finalElapsed = elapsed
+        }
+
         return NowPlayingSample(
-            timestamp: timestamp,
+            timestamp: finalTimestamp,
             title: title,
             artist: artist,
             album: album,
             artwork: artworkImage,
             duration: duration,
-            elapsed: elapsed,
+            elapsed: finalElapsed,
             rate: rate,
             isPlaying: isPlaying,
             appPID: pid,

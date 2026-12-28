@@ -1,0 +1,165 @@
+import AppKit
+import QuartzCore
+
+/// 菜单栏 Now Playing 歌名 / 歌词 GPU CALayer 覆盖视图。
+///
+/// 职责：
+/// - 文本/字体/对齐/尺寸/外观变化时，一次性将上栏文字光栅化为 Retina CGImage 存入 CALayer；
+/// - 30fps 滚动与 20fps 卡拉 OK 擦除填充每帧仅更新 layer 坐标与 mask 宽度，
+///   彻底绕开 `button.image = ...` 引发的 AppKit `_updateReplicants` 全栏快照与 XPC 同步风暴。
+final class NowPlayingMarqueeView: NSView {
+
+    private let dimLayer = CALayer()
+    private let litLayer = CALayer()
+    private let litMaskLayer = CALayer()
+
+    private var cachedConfigKey: String = ""
+    private var currentMetrics: ComponentRenderer.NowPlayingTitleMetrics?
+    private var renderedImageWidth: CGFloat = 0
+    private var lastBaseDrawX: CGFloat = 0
+    private var lastKaraoke: Bool = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = true
+
+        dimLayer.anchorPoint = .zero
+        litLayer.anchorPoint = .zero
+        litMaskLayer.anchorPoint = .zero
+        litMaskLayer.backgroundColor = NSColor.black.cgColor
+        litLayer.mask = litMaskLayer
+        litLayer.isHidden = true
+
+        layer?.addSublayer(dimLayer)
+        layer?.addSublayer(litLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// 点击穿透至底层的 NSStatusBarButton 以弹出下拉菜单
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        return nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if let m = currentMetrics {
+            rebuildBitmaps(metrics: m)
+        }
+    }
+
+    /// 配置文本与布局度量；仅在文本/样式/尺寸/外观变化时重新光栅化位图。
+    func configure(metrics: ComponentRenderer.NowPlayingTitleMetrics, isKaraoke: Bool) {
+        let appearanceName = effectiveAppearance.name.rawValue
+        let font = metrics.titleAttrs[.font] as? NSFont
+        let kern = (metrics.titleAttrs[.kern] as? CGFloat) ?? 0
+        let scale = ComponentRenderer.currentBackingScale
+        let key = "\(metrics.drawnTitle)|\(font?.fontName ?? "")|\(font?.pointSize ?? 0)|\(kern)|\(metrics.textRegionW)|\(metrics.titleClipH)|\(metrics.titleLocalY)|\(metrics.titleScroll ? 1 : 0)|\(isKaraoke ? 1 : 0)|\(appearanceName)|\(scale)"
+
+        currentMetrics = metrics
+        lastKaraoke = isKaraoke
+
+        if key != cachedConfigKey {
+            cachedConfigKey = key
+            rebuildBitmaps(metrics: metrics)
+        }
+
+        let offset = Self.computeScrollOffset(metrics: metrics, isKaraoke: isKaraoke, karaokeProgress: metrics.karaokeProgress)
+        updateMotion(offset: offset, karaokeProgress: isKaraoke ? metrics.karaokeProgress : nil)
+    }
+
+    /// 每帧高频更新：仅修改 layer 位置与遮罩宽度，零 CPU 光栅化。
+    func updateMotion(offset: CGFloat, karaokeProgress: Double?) {
+        guard let metrics = currentMetrics else { return }
+        let drawX = metrics.titleScroll ? -offset : metrics.titleLocalX
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dimLayer.position = CGPoint(x: drawX, y: 0)
+        if lastKaraoke, let p = karaokeProgress {
+            let clamped = min(max(p, 0), 1)
+            let litW = metrics.visualTitleW * CGFloat(clamped)
+            litLayer.isHidden = litW <= 0.5
+            litLayer.position = CGPoint(x: drawX, y: 0)
+            litMaskLayer.frame = CGRect(x: 0, y: 0, width: litW, height: metrics.titleClipH)
+        } else {
+            litLayer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    /// 与原 ComponentRenderer.renderNowPlaying 完全一致的滚动偏移计算。
+    static func computeScrollOffset(
+        metrics: ComponentRenderer.NowPlayingTitleMetrics,
+        isKaraoke: Bool,
+        karaokeProgress: Double?,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) -> CGFloat {
+        guard metrics.titleScroll else { return 0 }
+        if metrics.freezeScroll { return 0 }
+        if isKaraoke, let p = karaokeProgress {
+            // 匀速滚动：on-screen 擦除前沿严格等于 textRegionW * p，句中无突启突停拐点
+            let clamped = CGFloat(min(max(p, 0), 1))
+            let maxOffset = max(0, metrics.visualTitleW - metrics.textRegionW)
+            return maxOffset * clamped
+        }
+        let gap: CGFloat = 24
+        let cycle = metrics.naturalTitleW + gap
+        if let start = metrics.scrollStartTime {
+            // 新歌词/歌名出现后短暂停留 0.6s，再从头开始滚动
+            let elapsed = max(0, now - start - 0.6)
+            return (CGFloat(elapsed) * 18).truncatingRemainder(dividingBy: cycle)
+        }
+        return (CGFloat(now) * 18).truncatingRemainder(dividingBy: cycle)
+    }
+
+    private func rebuildBitmaps(metrics: ComponentRenderer.NowPlayingTitleMetrics) {
+        let imgW = max(1, ceil(metrics.visualTitleW + 2))
+        let imgH = max(1, ceil(metrics.titleClipH))
+        renderedImageWidth = imgW
+
+        let scale = ComponentRenderer.currentBackingScale
+        let textColor = NSColor.controlTextColor
+        var solidAttrs = metrics.titleAttrs
+        solidAttrs[.foregroundColor] = textColor
+
+        let drawText: ([NSAttributedString.Key: Any]) -> CGImage? = { [weak self] attrs in
+            guard let self else { return nil }
+            var cg: CGImage?
+            self.effectiveAppearance.performAsCurrentDrawingAppearance {
+                let img = ComponentRenderer.makeBitmapImage(size: NSSize(width: imgW, height: imgH), isTemplate: false) {
+                    (metrics.drawnTitle as NSString).draw(at: NSPoint(x: 0, y: metrics.titleLocalY), withAttributes: attrs)
+                }
+                var rect = NSRect(origin: .zero, size: img.size)
+                cg = img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+            }
+            return cg
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if lastKaraoke {
+            var dimAttrs = solidAttrs
+            dimAttrs[.foregroundColor] = textColor.withAlphaComponent(0.5)
+            dimLayer.contents = drawText(dimAttrs)
+            dimLayer.contentsScale = scale
+            dimLayer.bounds = CGRect(x: 0, y: 0, width: imgW, height: imgH)
+
+            litLayer.contents = drawText(solidAttrs)
+            litLayer.contentsScale = scale
+            litLayer.bounds = CGRect(x: 0, y: 0, width: imgW, height: imgH)
+            litLayer.isHidden = false
+        } else {
+            dimLayer.contents = drawText(solidAttrs)
+            dimLayer.contentsScale = scale
+            dimLayer.bounds = CGRect(x: 0, y: 0, width: imgW, height: imgH)
+
+            litLayer.contents = nil
+            litLayer.isHidden = true
+        }
+
+        CATransaction.commit()
+    }
+}

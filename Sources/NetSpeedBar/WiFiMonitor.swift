@@ -209,7 +209,9 @@ enum WiFiMonitor {
             channelInfo = band.isEmpty ? "\(ch.channelNumber)" : "\(ch.channelNumber) (\(band))"
         }
 
-        let security = l2Connected ? securityString(iface.security()) : nil
+        // 加密方式（CWInterface.security）会触发 CoreWiFi currentScanResult 同步 XPC，
+        // 菜单栏图标并不使用该字段，改为点开 Wi-Fi 下拉菜单时按需通过 currentSecurity() 查询。
+        let security: String? = nil
 
         stateLock.lock()
         if poweredOn {
@@ -295,6 +297,14 @@ enum WiFiMonitor {
             channelInfo: l2Connected ? channelInfo : nil,
             security: security
         )
+    }
+
+    /// 按需查询当前已连接 Wi-Fi 的加密方式（仅在打开下拉菜单时调用，避免事件刷新期主线程同步 XPC）。
+    static func currentSecurity() -> String? {
+        guard let iface = client.interface(), iface.powerOn(), iface.rssiValue() != 0, iface.wlanChannel() != nil else {
+            return nil
+        }
+        return securityString(iface.security())
     }
 
     private static func securityString(_ security: CWSecurity) -> String {

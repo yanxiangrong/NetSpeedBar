@@ -14,8 +14,13 @@ final class AudioTapManager: @unchecked Sendable {
 
     let ringBuffer: AudioRingBuffer
     private(set) var isRunning: Bool = false
+    private(set) var isPaused: Bool = false
     private(set) var sampleRate: Double = 48000.0
     var onSampleRateChange: ((Double) -> Void)?
+    /// 静音暂停后检测到其他应用重新开始音频输出时回调（主线程）
+    var onOutputActivityDetected: (() -> Void)?
+    /// 静音暂停后发现仍有应用占用输出设备（如静音通话）并已自动恢复捕获时回调（主线程）
+    var onSilencePauseAborted: (() -> Void)?
     fileprivate var channelCount: UInt32 = 2
     fileprivate let monoBuffer: UnsafeMutablePointer<Float>
     fileprivate let monoCapacity: Int = 8192
@@ -23,12 +28,16 @@ final class AudioTapManager: @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "com.netspeedbar.audiotap", qos: .utility)
     private var restartWorkItem: DispatchWorkItem?
     private var desiredRunning: Bool = false
+    private var monitoringOutputActivity: Bool = false
+    private var pauseGeneration: UInt64 = 0
 
     private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
 
     private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
+    private var runningSomewhereListener: AudioObjectPropertyListenerBlock?
+    private var monitoredOutputDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
 
     init(ringBuffer: AudioRingBuffer) {
         self.ringBuffer = ringBuffer
@@ -40,6 +49,7 @@ final class AudioTapManager: @unchecked Sendable {
         workQueue.sync {
             restartWorkItem?.cancel()
             restartWorkItem = nil
+            unregisterRunningSomewhereListenerOnQueue()
             unregisterDeviceChangeListenerOnQueue()
             cleanupHardwareOnQueue()
         }
@@ -59,7 +69,68 @@ final class AudioTapManager: @unchecked Sendable {
 
         workQueue.async { [weak self] in
             guard let self else { return }
+            self.pauseGeneration &+= 1
             self.desiredRunning = true
+            self.isPaused = false
+            self.monitoringOutputActivity = false
+            self.unregisterRunningSomewhereListenerOnQueue()
+            self.registerDeviceChangeListenerOnQueue()
+            guard !self.isRunning else { return }
+            _ = self.startOnQueue()
+        }
+    }
+
+    /// 暂停系统音频捕获并释放聚合设备与 PreventUserIdleSystemSleep 断言。
+    /// - Parameter monitorOutputActivity: true 表示因长时间静音暂停，会在 0.5s 后检测输出设备是否空闲，
+    ///   空闲时仅监听 kAudioDevicePropertyDeviceIsRunningSomewhere（零休眠断言），有声音再自动唤醒。
+    func pause(monitorOutputActivity: Bool) {
+        workQueue.async { [weak self] in
+            guard let self, self.desiredRunning else { return }
+            self.pauseGeneration &+= 1
+            let gen = self.pauseGeneration
+            self.restartWorkItem?.cancel()
+            self.restartWorkItem = nil
+            self.unregisterRunningSomewhereListenerOnQueue()
+            self.isPaused = true
+            self.monitoringOutputActivity = false
+            self.isRunning = false
+            self.cleanupHardwareOnQueue()
+            self.ringBuffer.reset()
+
+            guard monitorOutputActivity else { return }
+
+            // 等待 CoreAudio 完成聚合设备卸载，否则自身设备会让 DeviceIsRunningSomewhere 仍为 1
+            self.workQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self,
+                      self.pauseGeneration == gen,
+                      self.isPaused,
+                      self.desiredRunning else { return }
+                if Self.isDefaultOutputDeviceRunningSomewhere() {
+                    // 仍有应用占用音频输出（例如静音会议），立即恢复避免漏掉取消静音
+                    self.isPaused = false
+                    self.monitoringOutputActivity = false
+                    if #available(macOS 14.2, *) {
+                        _ = self.startOnQueue()
+                    }
+                    let cb = self.onSilencePauseAborted
+                    DispatchQueue.main.async { cb?() }
+                } else {
+                    self.monitoringOutputActivity = true
+                    self.registerRunningSomewhereListenerOnQueue()
+                }
+            }
+        }
+    }
+
+    /// 从暂停状态恢复系统音频捕获
+    func resume() {
+        guard #available(macOS 14.2, *) else { return }
+        workQueue.async { [weak self] in
+            guard let self, self.desiredRunning else { return }
+            self.pauseGeneration &+= 1
+            self.isPaused = false
+            self.monitoringOutputActivity = false
+            self.unregisterRunningSomewhereListenerOnQueue()
             self.registerDeviceChangeListenerOnQueue()
             guard !self.isRunning else { return }
             _ = self.startOnQueue()
@@ -70,9 +141,13 @@ final class AudioTapManager: @unchecked Sendable {
     func stop() {
         workQueue.async { [weak self] in
             guard let self else { return }
+            self.pauseGeneration &+= 1
             self.desiredRunning = false
+            self.isPaused = false
+            self.monitoringOutputActivity = false
             self.restartWorkItem?.cancel()
             self.restartWorkItem = nil
+            self.unregisterRunningSomewhereListenerOnQueue()
             self.unregisterDeviceChangeListenerOnQueue()
             guard self.isRunning || self.tapID != AudioObjectID(kAudioObjectUnknown) else { return }
             self.isRunning = false
@@ -85,9 +160,18 @@ final class AudioTapManager: @unchecked Sendable {
     func restart() {
         workQueue.async { [weak self] in
             guard let self, self.desiredRunning else { return }
+            if self.isPaused {
+                if self.monitoringOutputActivity {
+                    self.registerRunningSomewhereListenerOnQueue()
+                    if Self.isDefaultOutputDeviceRunningSomewhere() {
+                        self.handleOutputActivityOnQueue()
+                    }
+                }
+                return
+            }
             self.restartWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                guard let self, self.desiredRunning else { return }
+                guard let self, self.desiredRunning, !self.isPaused else { return }
                 guard #available(macOS 14.2, *) else { return }
                 self.isRunning = false
                 self.cleanupHardwareOnQueue()
@@ -246,7 +330,53 @@ final class AudioTapManager: @unchecked Sendable {
         }
     }
 
-    private static func defaultOutputDeviceUID() -> String {
+    private func registerRunningSomewhereListenerOnQueue() {
+        unregisterRunningSomewhereListenerOnQueue()
+        let devID = Self.defaultOutputDeviceID()
+        guard devID != AudioObjectID(kAudioObjectUnknown), devID != 0 else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.isPaused, self.monitoringOutputActivity else { return }
+            if Self.isDefaultOutputDeviceRunningSomewhere() {
+                self.handleOutputActivityOnQueue()
+            }
+        }
+        monitoredOutputDeviceID = devID
+        runningSomewhereListener = block
+        AudioObjectAddPropertyListenerBlock(devID, &addr, workQueue, block)
+    }
+
+    private func unregisterRunningSomewhereListenerOnQueue() {
+        if let block = runningSomewhereListener, monitoredOutputDeviceID != AudioObjectID(kAudioObjectUnknown) {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(monitoredOutputDeviceID, &addr, workQueue, block)
+        }
+        runningSomewhereListener = nil
+        monitoredOutputDeviceID = AudioObjectID(kAudioObjectUnknown)
+    }
+
+    private func handleOutputActivityOnQueue() {
+        guard desiredRunning, isPaused, monitoringOutputActivity else { return }
+        pauseGeneration &+= 1
+        isPaused = false
+        monitoringOutputActivity = false
+        unregisterRunningSomewhereListenerOnQueue()
+        if #available(macOS 14.2, *), !isRunning {
+            _ = startOnQueue()
+        }
+        let cb = onOutputActivityDetected
+        DispatchQueue.main.async { cb?() }
+    }
+
+    private static func defaultOutputDeviceID() -> AudioDeviceID {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -255,8 +385,30 @@ final class AudioTapManager: @unchecked Sendable {
         var defID = AudioDeviceID(0)
         var defSize = UInt32(MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &defSize, &defID) == noErr else {
-            return ""
+            return AudioObjectID(kAudioObjectUnknown)
         }
+        return defID
+    }
+
+    private static func isDefaultOutputDeviceRunningSomewhere() -> Bool {
+        let defID = defaultOutputDeviceID()
+        guard defID != AudioObjectID(kAudioObjectUnknown), defID != 0 else { return false }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(defID, &addr, 0, nil, &size, &running) == noErr else {
+            return false
+        }
+        return running != 0
+    }
+
+    private static func defaultOutputDeviceUID() -> String {
+        let defID = defaultOutputDeviceID()
+        guard defID != AudioObjectID(kAudioObjectUnknown), defID != 0 else { return "" }
         var uidAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceUID,
             mScope: kAudioObjectPropertyScopeGlobal,

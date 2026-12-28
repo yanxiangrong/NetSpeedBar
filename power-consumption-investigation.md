@@ -138,3 +138,85 @@
 
 - `coreaudiod` 仍因常驻 `AudioTap` 持有 `PreventUserIdleSystemSleep` 断言（即使无音频输出时），若需要进一步优化整机待机续航，可在长时间静音或锁屏/合盖时暂停 `AudioTap`。
 
+---
+
+## 6. v1.2.0 歌词滚动回归排查与 `NowPlayingMarqueeView` 根治
+
+加入 `nowPlayingLyricsEnabled`（歌词滚动/卡拉 OK）后，`v1.2.0`（PID `4930`）CPU 曾回到 **`28.5% ~ 39.4%`**（主线程空闲率仅 `0.18%`）：
+- `scrollTick()`（30fps）重绘 `combined` 位图并替换 `button.image`，再次触发 `NSStatusItem _updateReplicants`（`37.3%`）和 `CA::Layer::display_if_needed`（`35.0%`）；
+- `scrollTick()` 自身占 `13.7%`，而 `SpectrumView`（60fps）仅占 `0.86%`、`blinkTick()` 仅占 `0.86%`。
+
+### 已落地优化
+
+1. **新增 `Sources/NetSpeedBar/NowPlayingMarqueeView.swift`**：GPU `CALayer` 覆盖视图，仅在文本/字体/对齐/外观变化时一次性光栅化文字位图；滚动与卡拉 OK 擦除每帧只更新 layer `position` 与 `mask` 宽度，彻底不再重绘 `button.image`；支持点击穿透、深浅色自适应。
+2. **`ComponentRenderer.swift`**：新增 `omitTitle` 和共享 `NowPlayingTitleMetrics`，合并/分离模式均复用同一套度量与 `lockDX` 对齐。
+3. **`StatusBarController.swift`**：将 `scrollTickInterval` 从 `1/30s` 调整为 `1/20s`（20fps，与卡拉 OK 统一）并设置 `tolerance`；`scrollTick()` 仅更新 `NowPlayingMarqueeView`。
+
+### 实测对比（`v1.2.0`，同一台机器，歌词/卡拉 OK 滚动 + 60fps 彩色频谱同时开启）
+
+| 指标 | 优化前（PID `4930`） | 优化后（PID `6247`） | 改善 |
+|---|---|---|---|
+| **稳态 CPU** | `28.5% ~ 39.4%`（均值 ~`35.5%`） | **`11.3% ~ 16.3%`（均值 ~`14.3%`）** | **↓ ~60%** |
+| **常驻内存（Footprint）** | `52.5M`（peak `67.5M`） | **`22M`** | **↓ ~58%** |
+| **主线程空闲率（3s `sample`）** | `0.18%` (`3/1630`) | **`67.8%` (`1294/1909`)** | **↑ 377×** |
+| **`scrollTick()` 自身占比** | `13.7%` (`224/1630`) | **`0.37%` (`7/1909`)** | **↓ 37×** |
+| **`NSStatusItem _updateReplicants`** | `37.3%` (`608/1630`) | **`13.4%` (`255/1909`)** | **↓ ~64%** |
+| **`tickAudioVisualizer()`（60fps）** | `0.86%` | **`0.68%` (`13/1909`)** | 极低 |
+| **`blinkTick()`** | `0.86%` | **`0.99%` (`19/1909`)** | 极低 |
+
+> 剩余 `~13.4%` 的 `_updateReplicants` 主要来自 `blinkTick()` 和 `nowPlaying` 每 `0.5s~1s` 更新时间/进度条触发的 `button.image` 替换；如需进一步压至 `< 5%`，可将闪烁圆点与进度条也迁至 `CALayer`。
+
+---
+
+## 7. 网速闪烁符号 + 播放时间/进度条 `CALayer` 化与 `AudioTap` 休眠暂停
+
+### 已落地优化
+
+1. **新增 `Sources/NetSpeedBar/NetworkBlinkOverlayView.swift`**：预光栅化网速上下行「静止/高亮」符号位图，`blinkTick()` 直接切换 `CALayer.contents`/`isHidden`，不再重绘整张 `button.image`；兼容横排/竖排及所有符号样式（空心圆/实心圆/箭头/自定义），支持点击穿透与深浅色自适应。
+2. **新增 `Sources/NetSpeedBar/NowPlayingProgressView.swift`**：独立 GPU `CALayer` 渲染进度条与左右时间文字；`0.5s~1s` 更新时仅调整进度条宽度或替换单侧秒数小图，不再重绘 `button.image`，且无封面时 `NowPlaying` 底座可保持模板图。
+3. **`ComponentRenderer.swift`**：新增 `omitSymbols`、`omitProgress` 及共享度量 `NetworkSymbolSlotMetrics` / `NowPlayingProgressMetrics`，将 `formatNowPlayingTime` 开放为模块内共享。
+4. **`AudioTapManager.swift` & `StatusBarController.swift`**：
+   - 监听 `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked` 与 `NSWorkspace.willSleepNotification` / `didWakeNotification`，锁屏或休眠立即暂停 `AudioTap` 与频谱定时器；
+   - 连续静音超过 `15s` 时暂停 `AudioTap` 并释放 `PreventUserIdleSystemSleep` 断言；卸载后 `0.5s` 检查 `kAudioDevicePropertyDeviceIsRunningSomewhere`，若输出设备空闲则监听该属性零耗电待机，有声音立即唤醒；若仍有应用占用输出设备（如静音通话）则自动恢复并退避 `60s`（且须重新检测到声音后再尝试暂停），避免蓝牙抖动或频繁重建。
+   - 为 `blinkTimer` 增加 `tolerance`。
+
+### 实测对比（`v1.2.0`，同一台机器，60fps 彩色频谱 + 30fps 歌词/卡拉 OK 滚动 + 网速闪烁 + 进度条/时间全开）
+
+| 指标 | 上一轮（PID `6247`） | 本轮优化后（PID `9009`） | 改善 |
+|---|---|---|---|
+| **稳态 CPU** | `11.3% ~ 16.3%`（均值 ~`14.3%`） | **`5.8% ~ 12.0%`（均值 ~`8.4%`）** | **↓ ~41%**（较初始 `35.5%` **↓ ~76%**） |
+| **常驻内存（Footprint）** | `22M` | **`20.9M`**（peak `25.3M`） | **↓ ~5%**（较初始 `52.5M` **↓ ~60%**） |
+| **主线程空闲率（3s `sample`）** | `67.8%` (`1294/1909`) | **`80.3%` (`1477/1839`)** | **+12.5 pct** |
+| **`NSStatusItem _updateReplicants`** | `13.4%` (`255/1909`) | **`6.1%` (`112/1839`)** | **↓ ~54%**（较初始 `37.3%` **↓ ~84%**） |
+| **`blinkTick()`（30fps）** | `0.99%` (`19/1909`) | **`0.11%` (`2/1839`)** | **↓ 9×** |
+| **`scrollTick()`（30fps）** | `0.37%` (`7/1909`) | **`0.43%` (`8/1839`)** | 极低 |
+| **`tickAudioVisualizer()`（60fps）** | `0.68%` (`13/1909`) | **`1.03%` (`19/1839`)** | 极低 |
+| **休眠断言（`PreventUserIdleSystemSleep`）** | 常驻 | 有声时活跃，静音 `>15s` 且无其他应用占用输出设备，或锁屏/休眠时释放 | 已落地 |
+
+---
+
+## 8. Wi-Fi `security()` 懒加载与 `NowPlaying` 底座去重
+
+### 已落地优化
+
+1. **`Sources/NetSpeedBar/WiFiMonitor.swift` & `StatusBarController.swift`**：
+   - 将 `CWInterface.security()`（同步 `CoreWiFi currentScanResult` XPC 调用）移出 `WiFiMonitor.snapshot()`；
+   - 新增 `WiFiMonitor.currentSecurity()`，仅在用户点开 Wi-Fi 下拉菜单时按需查询。
+2. **`Sources/NetSpeedBar/StatusBarController.swift` (`applyNowPlayingSample`)**：
+   - 当播放状态、封面对象（指针比对 `===`）、时长（取整秒）未变化且 `NowPlayingMarqueeView` / `NowPlayingProgressView` 已挂载时，直接更新图层（仅在标题或卡拉 OK 状态变化时重配文字图层），跳过 `markDirty("nowPlaying")` 与整栏位图重拍。
+
+### 实测对比（`v1.2.0`，同一台机器）
+
+| 指标 | 上一轮（PID `9009`） | 本轮优化后（PID `10319`） | 改善 |
+|---|---|---|---|
+| **稳态 CPU** | `5.8% ~ 12.0%`（~`8.4%`） | **`4.6% ~ 6.4%`（~`5.9%`）** | **↓ ~30%**（较初始 `35.5%` **↓ ~83%**） |
+| **常驻内存（Footprint）** | `20.9M`（peak `25.3M`） | **`20.4M`**（peak `22.7M`） | **↓ ~61%**（较初始 `52.5M`） |
+| **主线程空闲率（3s `sample`）** | `80.3%` (`1477/1839`) | **`91.0%` (`1783/1959`)** | **+10.7 pct** |
+| **`NSStatusItem _updateReplicants`** | `6.1%` (`112/1839`) | **`3.1%` (`61/1959`)** | **↓ ~49%**（较初始 `37.3%` **↓ ~92%**） |
+| **`CWInterface.security()`** | `1.1%` (`21/1839`) | **`0%`** | 彻底消除 |
+| **`renderNowPlayingImage`** | `5` 样本 | **`0` 样本** | 底座冗余重绘消除 |
+| **`blinkTick()`（30fps）** | `0.11%` (`2/1839`) | **`0.10%` (`2/1959`)** | 极低 |
+
+
+
+

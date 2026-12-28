@@ -1,6 +1,6 @@
 import AppKit
 
-final class NowPlayingSettingsView: SettingsFormView {
+final class NowPlayingSettingsView: SettingsFormView, NSTextFieldDelegate {
 
     private var showCheckbox: NSButton!
     private var hideWhenIdleCheckbox: NSButton!
@@ -23,11 +23,26 @@ final class NowPlayingSettingsView: SettingsFormView {
     private var overflowPopup: NSPopUpButton!
     private var artworkFallbackPopup: NSPopUpButton!
     private var artworkFallbackRow: NSStackView!
+    private var lyricsCheckbox: NSButton!
+    private var lyricsKaraokeCheckbox: NSButton!
+    private var lyricsPortField: NSTextField!
+    private var lyricsPortRow: NSStackView!
+    private var lyricsStatusLabel: NSTextField!
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setup()
         reloadFromSettings()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(lyricsStatusChanged),
+            name: .lyricsServerStatusDidChange,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     required init?(coder: NSCoder) {
@@ -130,6 +145,24 @@ final class NowPlayingSettingsView: SettingsFormView {
         availableFonts = font.availableFonts
         addSection(title: L("Appearance"), rows: [font.row])
 
+        lyricsCheckbox = makeCheckbox(L("Enable Lyrics WebSocket Server"), target: self, action: #selector(lyricsEnabledChanged))
+        lyricsKaraokeCheckbox = makeCheckbox(L("Karaoke wipe fill"), target: self, action: #selector(lyricsKaraokeChanged))
+        lyricsPortField = makeTextField(width: 80, target: self, action: #selector(lyricsPortChanged))
+        lyricsPortField.placeholderString = "27699"
+        lyricsPortField.delegate = self
+        lyricsPortRow = makeRow(L("Port:"), control: lyricsPortField)
+        lyricsStatusLabel = makeLabel("")
+        lyricsStatusLabel.font = .systemFont(ofSize: 11)
+        lyricsStatusLabel.textColor = .secondaryLabelColor
+        lyricsPortRow.addArrangedSubview(lyricsStatusLabel)
+        let lyricsNote = makeNote(L("Listens on 127.0.0.1 only. Displays pushed lyrics in the title slot, falling back to the song title when idle or no lyric line is active. Accepts plain text, JSON {\"lyric\":\"...\"}, or LRC {\"lrc\":\"...\"}."))
+        addSection(title: L("Lyrics"), rows: [
+            lyricsCheckbox,
+            lyricsKaraokeCheckbox,
+            lyricsPortRow,
+            lyricsNote,
+        ])
+
         addRestoreButton(action: #selector(restoreDefaults))
     }
 
@@ -170,6 +203,11 @@ final class NowPlayingSettingsView: SettingsFormView {
         selectFont(fontPopup, name: s.nowPlayingFontName, availableFonts: availableFonts)
         selectFontSize(sizePopup, size: s.nowPlayingFontSize)
 
+        lyricsCheckbox.state = s.nowPlayingLyricsEnabled ? .on : .off
+        lyricsKaraokeCheckbox.state = s.nowPlayingLyricsKaraoke ? .on : .off
+        lyricsPortField.stringValue = "\(s.nowPlayingLyricsPort)"
+        updateLyricsStatusLabel()
+
         let on = s.showNowPlaying
         supportedLabel.isHidden = false
         updateEnabled(on: on)
@@ -191,6 +229,32 @@ final class NowPlayingSettingsView: SettingsFormView {
         alignPopup.isEnabled = on
         fontPopup.isEnabled = on
         sizePopup.isEnabled = on
+        lyricsCheckbox.isEnabled = on
+        lyricsKaraokeCheckbox.isEnabled = on && Settings.shared.nowPlayingLyricsEnabled
+        lyricsPortField.isEnabled = on && Settings.shared.nowPlayingLyricsEnabled
+    }
+
+    private func updateLyricsStatusLabel() {
+        let s = Settings.shared
+        guard s.showNowPlaying && s.nowPlayingLyricsEnabled else {
+            lyricsStatusLabel.stringValue = L("Stopped")
+            lyricsStatusLabel.textColor = .secondaryLabelColor
+            return
+        }
+        switch LyricsWebSocketServer.shared.status {
+        case .listening(let port, let clients):
+            lyricsStatusLabel.stringValue = String(format: L("ws://127.0.0.1:%d · %d connected"), port, clients)
+            lyricsStatusLabel.textColor = .systemGreen
+        case .starting(let port):
+            lyricsStatusLabel.stringValue = String(format: L("Starting on %d…"), port)
+            lyricsStatusLabel.textColor = .secondaryLabelColor
+        case .failed(_, let message):
+            lyricsStatusLabel.stringValue = message
+            lyricsStatusLabel.textColor = .systemRed
+        case .stopped:
+            lyricsStatusLabel.stringValue = L("Stopped")
+            lyricsStatusLabel.textColor = .secondaryLabelColor
+        }
     }
 
     override func updatePreview() {
@@ -291,5 +355,39 @@ final class NowPlayingSettingsView: SettingsFormView {
     @objc private func restoreDefaults() {
         Settings.shared.restoreNowPlayingDefaults()
         reloadFromSettings()
+    }
+
+    @objc private func lyricsEnabledChanged() {
+        Settings.shared.nowPlayingLyricsEnabled = lyricsCheckbox.state == .on
+        updateEnabled(on: showCheckbox.state == .on)
+        updateLyricsStatusLabel()
+    }
+
+    @objc private func lyricsKaraokeChanged() {
+        Settings.shared.nowPlayingLyricsKaraoke = lyricsKaraokeCheckbox.state == .on
+    }
+
+    @objc private func lyricsPortChanged() {
+        commitLyricsPort()
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, field === lyricsPortField else { return }
+        commitLyricsPort()
+    }
+
+    private func commitLyricsPort() {
+        let raw = lyricsPortField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let port = Int(raw), (1024...65535).contains(port) {
+            if port != Settings.shared.nowPlayingLyricsPort {
+                Settings.shared.nowPlayingLyricsPort = port
+            }
+        } else {
+            lyricsPortField.stringValue = "\(Settings.shared.nowPlayingLyricsPort)"
+        }
+    }
+
+    @objc private func lyricsStatusChanged() {
+        updateLyricsStatusLabel()
     }
 }
