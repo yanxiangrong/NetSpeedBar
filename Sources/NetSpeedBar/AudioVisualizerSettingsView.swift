@@ -115,6 +115,7 @@ final class AudioVisualizerSettingsView: SettingsFormView {
         NSLayoutConstraint.activate([
             spectrum.centerXAnchor.constraint(equalTo: previewArea.centerXAnchor),
             spectrum.centerYAnchor.constraint(equalTo: previewArea.centerYAnchor),
+            spectrum.heightAnchor.constraint(equalToConstant: 28),
             spectrum.topAnchor.constraint(greaterThanOrEqualTo: previewArea.topAnchor, constant: 6),
             spectrum.bottomAnchor.constraint(lessThanOrEqualTo: previewArea.bottomAnchor, constant: -6),
             spectrum.widthAnchor.constraint(lessThanOrEqualTo: previewArea.widthAnchor, constant: -24),
@@ -179,8 +180,10 @@ final class AudioVisualizerSettingsView: SettingsFormView {
     private func updatePreviewConfiguration() {
         guard let previewSpectrumView else { return }
         let s = Settings.shared
-        let width = min(previewArea.bounds.width > 0 ? previewArea.bounds.width - 24 : 240,
-                        CGFloat(s.audioVisualizerWidth))
+        let maxW = previewArea.bounds.width > 0
+            ? previewArea.bounds.width - 24
+            : SettingsWindowController.contentWidth - Self.pageInsets.left - Self.pageInsets.right - 36
+        let width = min(maxW, CGFloat(s.audioVisualizerWidth))
         let actualW = SpectrumView.actualWidth(for: max(40, width), style: s.audioVisualizerStyle, bandCount: s.audioVisualizerBands)
         previewSpectrumView.configure(
             width: actualW,

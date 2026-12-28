@@ -66,6 +66,23 @@ final class SpectrumView: NSView {
         NSSize(width: visualizerWidth, height: NSStatusBar.system.thickness)
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshSystemColors()
+    }
+
+    private func refreshSystemColors() {
+        guard colorMode == .system else { return }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let col = NSColor.controlTextColor.cgColor
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for l in barLayers { l.backgroundColor = col }
+            waveformLayer?.strokeColor = col
+            CATransaction.commit()
+        }
+    }
+
     /// 配置布局参数并重构 CALayer 树
     func configure(
         width: CGFloat,
@@ -87,35 +104,37 @@ final class SpectrumView: NSView {
         let totalWidth = effectiveWidth
         let menuBarHeight = height
 
-        switch style {
-        case .spectrum, .mirror, .minimal:
-            let effectiveBands = (style == .minimal) ? min(8, bandCount) : bandCount
-            let spacing: CGFloat = (style == .minimal) ? 2.5 : 1.5
-            let totalSpacing = CGFloat(effectiveBands - 1) * spacing
-            let rawBarW = max(1.5, (totalWidth - totalSpacing) / CGFloat(effectiveBands))
-            let barW = max(1.5, (rawBarW * 2).rounded() / 2.0)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            switch style {
+            case .spectrum, .mirror, .minimal:
+                let effectiveBands = (style == .minimal) ? min(8, bandCount) : bandCount
+                let spacing: CGFloat = (style == .minimal) ? 2.5 : 1.5
+                let totalSpacing = CGFloat(effectiveBands - 1) * spacing
+                let rawBarW = max(1.5, (totalWidth - totalSpacing) / CGFloat(effectiveBands))
+                let barW = max(1.5, (rawBarW * 2).rounded() / 2.0)
 
-            // 无左右内边距：第一根柱子从 x = 0 开始，最后一根柱子右边缘恰好贴合 totalWidth
-            for i in 0..<effectiveBands {
-                let l = CALayer()
-                l.cornerRadius = (barW >= 3.0) ? 1.0 : 0.5
-                l.backgroundColor = resolveColor(bandIndex: i, totalBands: effectiveBands)
-                let x = CGFloat(i) * (barW + spacing)
-                l.frame = CGRect(x: x, y: Self.verticalPadding, width: barW, height: 1)
-                layer?.addSublayer(l)
-                barLayers.append(l)
+                // 无左右内边距：第一根柱子从 x = 0 开始，最后一根柱子右边缘恰好贴合 totalWidth
+                for i in 0..<effectiveBands {
+                    let l = CALayer()
+                    l.cornerRadius = (barW >= 3.0) ? 1.0 : 0.5
+                    l.backgroundColor = resolveColor(bandIndex: i, totalBands: effectiveBands)
+                    let x = CGFloat(i) * (barW + spacing)
+                    l.frame = CGRect(x: x, y: Self.verticalPadding, width: barW, height: 1)
+                    layer?.addSublayer(l)
+                    barLayers.append(l)
+                }
+
+            case .waveform:
+                let shape = CAShapeLayer()
+                shape.frame = CGRect(x: 0, y: 0, width: totalWidth, height: menuBarHeight)
+                shape.lineWidth = 1.5
+                shape.lineCap = .round
+                shape.lineJoin = .round
+                shape.fillColor = CGColor.clear
+                shape.strokeColor = (colorMode == .accent) ? NSColor.controlAccentColor.cgColor : NSColor.controlTextColor.cgColor
+                layer?.addSublayer(shape)
+                self.waveformLayer = shape
             }
-
-        case .waveform:
-            let shape = CAShapeLayer()
-            shape.frame = CGRect(x: 0, y: 0, width: totalWidth, height: menuBarHeight)
-            shape.lineWidth = 1.5
-            shape.lineCap = .round
-            shape.lineJoin = .round
-            shape.fillColor = CGColor.clear
-            shape.strokeColor = (colorMode == .accent) ? NSColor.controlAccentColor.cgColor : NSColor.controlTextColor.cgColor
-            layer?.addSublayer(shape)
-            self.waveformLayer = shape
         }
 
         invalidateIntrinsicContentSize()
@@ -147,30 +166,24 @@ final class SpectrumView: NSView {
             let count = min(barLayers.count, values.count)
             let baseY = verticalPadding
             for i in 0..<count {
-                let v = CGFloat(values[i])
+                let v = CGFloat(min(1.0, max(0.0, values[i])))
                 let h = max(1.0, v * maxHeight)
                 var f = barLayers[i].frame
                 f.origin.y = baseY
                 f.size.height = h
                 barLayers[i].frame = f
-                if colorMode == .system {
-                    barLayers[i].backgroundColor = NSColor.controlTextColor.cgColor
-                }
             }
 
         case .mirror:
             let count = min(barLayers.count, values.count)
             let centerY = menuBarHeight / 2.0
             for i in 0..<count {
-                let v = CGFloat(values[i])
+                let v = CGFloat(min(1.0, max(0.0, values[i])))
                 let h = max(1.0, v * maxHeight)
                 var f = barLayers[i].frame
                 f.origin.y = centerY - (h / 2.0)
                 f.size.height = h
                 barLayers[i].frame = f
-                if colorMode == .system {
-                    barLayers[i].backgroundColor = NSColor.controlTextColor.cgColor
-                }
             }
 
         case .minimal:
@@ -179,22 +192,16 @@ final class SpectrumView: NSView {
             let baseY = verticalPadding
             for i in 0..<count {
                 let valIndex = min(values.count - 1, i * step)
-                let v = CGFloat(values[valIndex])
+                let v = CGFloat(min(1.0, max(0.0, values[valIndex])))
                 let h = max(1.5, v * maxHeight)
                 var f = barLayers[i].frame
                 f.origin.y = baseY
                 f.size.height = h
                 barLayers[i].frame = f
-                if colorMode == .system {
-                    barLayers[i].backgroundColor = NSColor.controlTextColor.cgColor
-                }
             }
 
         case .waveform:
             guard let wave = waveformLayer else { break }
-            if colorMode == .system {
-                wave.strokeColor = NSColor.controlTextColor.cgColor
-            }
             let path = CGMutablePath()
             let w = visualizerWidth
             let centerY = menuBarHeight / 2.0
@@ -206,7 +213,7 @@ final class SpectrumView: NSView {
 
             for i in 0..<count {
                 let x = CGFloat(i) * stepX
-                let v = CGFloat(values[i])
+                let v = CGFloat(min(1.0, max(0.0, values[i])))
                 // 对称起伏波形
                 let sign: CGFloat = (i % 2 == 0) ? 1.0 : -1.0
                 let y = centerY + sign * (v * (maxHeight / 2.0) * 0.9)

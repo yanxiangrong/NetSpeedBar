@@ -10,6 +10,8 @@ final class CoreGridView: NSView {
 
     private var blockLayers: [BlockLayers] = []
     private var currentUsages: [Double] = []
+    private var currentBlocks: [BlockLayout] = []
+    private var isGradientMode: Bool = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -19,32 +21,64 @@ final class CoreGridView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// 点击穿透：让鼠标点击穿透至底层的 NSStatusBarButton 以弹出下拉菜单
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        return nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        guard !isGradientMode else { return }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let borderCol = NSColor.controlTextColor.withAlphaComponent(0.3).cgColor
+            let fillCol = NSColor.controlTextColor.cgColor
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for layers in blockLayers {
+                layers.border.borderColor = borderCol
+                layers.fill.backgroundColor = fillCol
+            }
+            CATransaction.commit()
+        }
+    }
+
     // Called whenever layout or settings change — rebuilds CALayer tree
     func configure(coreCount: Int, blocks: [BlockLayout], menuBarHeight: CGFloat, isGradient: Bool) {
+        self.currentBlocks = blocks
+        self.isGradientMode = isGradient
         layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
         blockLayers.removeAll()
 
-        for b in blocks {
-            if isGradient {
-                let l = CALayer()
-                l.frame = b.rect
-                l.cornerRadius = 0
-                l.backgroundColor = gradientColor(usage: 0)
-                layer?.addSublayer(l)
-                blockLayers.append(BlockLayers(border: l, fill: l))
-            } else {
-                let border = CALayer()
-                border.frame = b.rect
-                border.backgroundColor = CGColor.clear
-                border.borderColor = NSColor.controlTextColor.withAlphaComponent(0.3).cgColor
-                border.borderWidth = 1
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let borderCol = NSColor.controlTextColor.withAlphaComponent(0.3).cgColor
+            let fillCol = NSColor.controlTextColor.cgColor
 
-                let fill = CALayer()
-                fill.backgroundColor = NSColor.controlTextColor.cgColor
-                fill.frame = CGRect(x: 1, y: 1, width: b.rect.width - 2, height: 0)
-                border.addSublayer(fill)
-                layer?.addSublayer(border)
-                blockLayers.append(BlockLayers(border: border, fill: fill))
+            for b in blocks {
+                if isGradient {
+                    let l = CALayer()
+                    l.frame = b.rect
+                    l.cornerRadius = 0
+                    l.backgroundColor = gradientColor(usage: 0)
+                    layer?.addSublayer(l)
+                    blockLayers.append(BlockLayers(border: l, fill: l))
+                } else {
+                    let border = CALayer()
+                    border.frame = b.rect
+                    border.backgroundColor = CGColor.clear
+                    border.borderColor = borderCol
+                    border.borderWidth = 1
+
+                    let fill = CALayer()
+                    fill.backgroundColor = fillCol
+                    // 底部锚点固定，过渡动画时从底向上平滑伸缩，避免亚像素抖动
+                    fill.anchorPoint = CGPoint(x: 0.5, y: 0)
+                    let innerW = max(0, b.rect.width - 2)
+                    fill.bounds = CGRect(x: 0, y: 0, width: innerW, height: 0)
+                    fill.position = CGPoint(x: b.rect.width / 2, y: 1)
+                    border.addSublayer(fill)
+                    layer?.addSublayer(border)
+                    blockLayers.append(BlockLayers(border: border, fill: fill))
+                }
             }
         }
 
@@ -56,7 +90,7 @@ final class CoreGridView: NSView {
 
     func update(usages: [Double], blocks: [BlockLayout], isGradient: Bool, animated: Bool = true) {
         currentUsages = usages
-        guard blockLayers.count == usages.count else { return }
+        guard blockLayers.count == usages.count, blocks.count == usages.count else { return }
 
         CATransaction.begin()
         if animated {
@@ -67,16 +101,17 @@ final class CoreGridView: NSView {
         }
 
         for i in 0..<min(usages.count, blockLayers.count) {
-            let usage = min(usages[i], 100) / 100.0
+            let usage = min(max(usages[i], 0), 100) / 100.0
             let b = blocks[i]
             let layers = blockLayers[i]
 
             if isGradient {
                 layers.border.backgroundColor = gradientColor(usage: usage)
             } else {
-                let innerHeight = b.rect.height - 2
+                let innerHeight = max(0, b.rect.height - 2)
                 let fillH = usage > 0 ? max(1, innerHeight * CGFloat(usage)) : 0
-                layers.fill.frame = CGRect(x: 1, y: 1, width: b.rect.width - 2, height: fillH)
+                let innerW = max(0, b.rect.width - 2)
+                layers.fill.bounds = CGRect(x: 0, y: 0, width: innerW, height: fillH)
             }
         }
 

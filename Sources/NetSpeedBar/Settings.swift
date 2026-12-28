@@ -997,86 +997,37 @@ final class Settings {
 
     // MARK: - Derived
 
-    var resolvedFont: NSFont {
-        let size = max(6, min(fontSize, 24))
-        if let name = fontName, let font = NSFont(name: name, size: size) {
-            return font
+    private var fontCache: [String: NSFont] = [:]
+
+    private func cachedFont(name: String?, size: CGFloat, monospaced: Bool = true) -> NSFont {
+        let clamped = max(6, min(size, 24))
+        let key = "\(name ?? "")|\(clamped)|\(monospaced ? 1 : 0)"
+        if let hit = fontCache[key] { return hit }
+        let font: NSFont
+        if let name = name, let custom = NSFont(name: name, size: clamped) {
+            font = custom
+        } else if monospaced {
+            font = NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
+        } else {
+            font = .systemFont(ofSize: clamped, weight: .regular)
         }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        fontCache[key] = font
+        return font
     }
 
-    var resolvedCPUFont: NSFont {
-        let size = max(6, min(cpuFontSize, 24))
-        if let name = cpuFontName, let font = NSFont(name: name, size: size) {
-            return font
-        }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-    }
-
-    var resolvedPowerFont: NSFont {
-        let size = max(6, min(powerFontSize, 24))
-        if let name = powerFontName, let font = NSFont(name: name, size: size) {
-            return font
-        }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-    }
-
-    var resolvedClockFont: NSFont {
-        let size = max(6, min(clockFontSize, 24))
-        if let name = clockFontName, let font = NSFont(name: name, size: size) {
-            return font
-        }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-    }
-
-    var resolvedWiFiFont: NSFont {
-        let size = max(6, min(wifiFontSize, 24))
-        if let name = wifiFontName, let font = NSFont(name: name, size: size) {
-            return font
-        }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-    }
-
-    var resolvedVolumeFont: NSFont {
-        let size = max(6, min(volumeFontSize, 24))
-        if let name = volumeFontName, let font = NSFont(name: name, size: size) {
-            return font
-        }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-    }
-
-    var resolvedProxyFont: NSFont {
-        let size = max(6, min(proxyFontSize, 24))
-        if let name = proxyFontName, let font = NSFont(name: name, size: size) {
-            return font
-        }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-    }
-
-    var resolvedIMEFont: NSFont {
-        let size = max(6, min(imeFontSize, 24))
-        if let name = imeFontName, let font = NSFont(name: name, size: size) {
-            return font
-        }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-    }
-
-    var resolvedNowPlayingFont: NSFont {
-        let size = max(6, min(nowPlayingFontSize, 24))
-        if let name = nowPlayingFontName, let font = NSFont(name: name, size: size) {
-            return font
-        }
-        // 歌名/歌词用非等宽系统字体；进度时间标签才用等宽数字字体
-        return .systemFont(ofSize: size, weight: .regular)
-    }
+    var resolvedFont: NSFont { cachedFont(name: fontName, size: fontSize) }
+    var resolvedCPUFont: NSFont { cachedFont(name: cpuFontName, size: cpuFontSize) }
+    var resolvedPowerFont: NSFont { cachedFont(name: powerFontName, size: powerFontSize) }
+    var resolvedClockFont: NSFont { cachedFont(name: clockFontName, size: clockFontSize) }
+    var resolvedWiFiFont: NSFont { cachedFont(name: wifiFontName, size: wifiFontSize) }
+    var resolvedVolumeFont: NSFont { cachedFont(name: volumeFontName, size: volumeFontSize) }
+    var resolvedProxyFont: NSFont { cachedFont(name: proxyFontName, size: proxyFontSize) }
+    var resolvedIMEFont: NSFont { cachedFont(name: imeFontName, size: imeFontSize) }
+    var resolvedNowPlayingFont: NSFont { cachedFont(name: nowPlayingFontName, size: nowPlayingFontSize, monospaced: false) }
 
     /// 根据组件字体名与单位字号解析单位字体。unitSize<=0 表示跟随数字字号。
     private func resolveUnitFont(name: String?, unitSize: CGFloat, numberSize: CGFloat) -> NSFont {
-        let size = unitSize > 0 ? max(6, min(unitSize, 24)) : max(6, min(numberSize, 24))
-        if let name = name, let font = NSFont(name: name, size: size) {
-            return font
-        }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        cachedFont(name: name, size: unitSize > 0 ? unitSize : numberSize)
     }
 
     var resolvedNetworkUnitFont: NSFont { resolveUnitFont(name: fontName, unitSize: networkUnitFontSize, numberSize: fontSize) }

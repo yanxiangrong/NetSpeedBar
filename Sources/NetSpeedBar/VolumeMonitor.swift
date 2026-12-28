@@ -2,8 +2,97 @@ import Foundation
 import CoreAudio
 import AudioToolbox
 
-enum OutputDeviceKind {
-    case builtInSpeaker, headphones, bluetooth, usb, hdmi, displayPort, airplay, other
+enum OutputDeviceKind: Equatable {
+    case builtInSpeaker
+    case headphones        // 有线耳机 / 3.5mm 耳机口 / USB 耳机
+    case airpods           // AirPods (1/2/3/4)
+    case airpodsPro        // AirPods Pro
+    case airpodsMax        // AirPods Max
+    case beatsHeadphones   // Beats 头戴式 / 通用 Beats
+    case beatsEarbuds      // Beats 入耳式
+    case homepod           // HomePod
+    case homepodMini       // HomePod mini
+    case bluetoothSpeaker  // 蓝牙音箱
+    case bluetooth         // 蓝牙耳机 / 通用蓝牙音频设备
+    case usb               // USB 音频设备 / DAC / 外置音箱
+    case hdmi              // HDMI 显示器 / 电视
+    case displayPort       // DisplayPort / Thunderbolt 显示器
+    case airplay           // AirPlay
+    case virtual           // 虚拟 / 聚合设备
+    case other
+
+    /// 是否使用喇叭波形图标（`speaker.wave.3.fill` variableValue / `speaker.slash.fill`）
+    var isSpeakerGlyph: Bool {
+        switch self {
+        case .builtInSpeaker, .virtual, .other:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 优先使用的 SF Symbol 候选列表（按兼容性依次回退，适配 macOS 13+）
+    var symbolCandidates: [String] {
+        switch self {
+        case .builtInSpeaker:
+            return ["speaker.wave.3.fill", "speaker.wave.2.fill"]
+        case .headphones:
+            return ["headphones"]
+        case .airpods:
+            return ["airpods", "headphones"]
+        case .airpodsPro:
+            return ["airpodspro", "headphones"]
+        case .airpodsMax:
+            return ["airpodsmax", "headphones"]
+        case .beatsHeadphones:
+            return ["beats.headphones", "headphones"]
+        case .beatsEarbuds:
+            return ["beats.earphones", "earbuds", "headphones"]
+        case .homepod:
+            return ["homepod.fill", "hifispeaker.fill"]
+        case .homepodMini:
+            return ["homepodmini.fill", "hifispeaker.fill"]
+        case .bluetoothSpeaker:
+            return ["hifispeaker.fill", "speaker.wave.2.fill"]
+        case .bluetooth:
+            return ["headphones"]
+        case .usb:
+            return ["hifispeaker.fill", "speaker.wave.2.fill"]
+        case .hdmi:
+            return ["tv.fill", "display"]
+        case .displayPort:
+            return ["display"]
+        case .airplay:
+            return ["airplayaudio", "speaker.wave.2.fill"]
+        case .virtual:
+            return ["speaker.wave.3.fill", "speaker.wave.2.fill"]
+        case .other:
+            return ["speaker.wave.3.fill", "speaker.wave.2.fill"]
+        }
+    }
+
+    /// 设备类型的可读名称（用于下拉菜单详情）
+    var displayName: String {
+        switch self {
+        case .builtInSpeaker:   return L("Built-in Speakers")
+        case .headphones:       return L("Headphones")
+        case .airpods:          return "AirPods"
+        case .airpodsPro:       return "AirPods Pro"
+        case .airpodsMax:       return "AirPods Max"
+        case .beatsHeadphones:  return L("Beats Headphones")
+        case .beatsEarbuds:     return L("Beats Earbuds")
+        case .homepod:          return "HomePod"
+        case .homepodMini:      return "HomePod mini"
+        case .bluetoothSpeaker: return L("Bluetooth Speaker")
+        case .bluetooth:        return L("Bluetooth Headphones")
+        case .usb:              return L("USB Audio")
+        case .hdmi:             return "HDMI"
+        case .displayPort:      return "DisplayPort"
+        case .airplay:          return "AirPlay"
+        case .virtual:          return L("Virtual Audio")
+        case .other:            return L("Audio Output")
+        }
+    }
 }
 
 struct VolumeSample {
@@ -12,11 +101,16 @@ struct VolumeSample {
     let deviceID: AudioDeviceID
     let kind: OutputDeviceKind
     let deviceName: String
-    let volume: Double        // 0.0...1.0
+    let volume: Double          // 0.0...1.0
     let isMuted: Bool
+    let hasVolumeControl: Bool
+    let isVolumeSettable: Bool
     let sampleRate: Double
     var volumePercent: Int { Int((volume * 100).rounded()) }
-    var effectivelyMuted: Bool { isMuted || volume <= 0.0001 }
+    var effectivelyMuted: Bool {
+        if isMuted { return true }
+        return hasVolumeControl && volume <= 0.0001
+    }
 }
 
 struct OutputDevice {
@@ -54,7 +148,9 @@ enum VolumeMonitor {
         guard dev != AudioDeviceID(kAudioObjectUnknown) else { return nil }
 
         let (kind, name) = deviceKindAndName(dev)
-        let volume = readVolume(dev)
+        let hasVol = hasVolumeControl(dev)
+        let settable = hasVol && isVolumeSettable(dev)
+        let volume = hasVol ? readVolume(dev) : 0
         let muted = readMute(dev)
         let rate = readSampleRate(dev)
 
@@ -66,8 +162,33 @@ enum VolumeMonitor {
             deviceName: name,
             volume: volume,
             isMuted: muted,
+            hasVolumeControl: hasVol,
+            isVolumeSettable: settable,
             sampleRate: rate
         )
+    }
+
+    static func hasVolumeControl(_ dev: AudioDeviceID) -> Bool {
+        var addr = address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain)
+        if AudioObjectHasProperty(dev, &addr) { return true }
+        for ch in [UInt32(1), UInt32(2)] {
+            var a = address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, ch)
+            if AudioObjectHasProperty(dev, &a) { return true }
+        }
+        return false
+    }
+
+    static func hasMuteControl(_ dev: AudioDeviceID) -> Bool {
+        var addr = address(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain)
+        return AudioObjectHasProperty(dev, &addr)
+    }
+
+    static func isMuteSettable(_ dev: AudioDeviceID) -> Bool {
+        var addr = address(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain)
+        var settable = DarwinBoolean(false)
+        return AudioObjectHasProperty(dev, &addr)
+            && AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr
+            && settable.boolValue
     }
 
     static func readVolume(_ dev: AudioDeviceID) -> Double {
@@ -133,59 +254,166 @@ enum VolumeMonitor {
 
     static func deviceKindAndName(_ dev: AudioDeviceID) -> (OutputDeviceKind, String) {
         let name = deviceName(dev)
+        let uid = stringProperty(dev, kAudioDevicePropertyDeviceUID) ?? ""
+        let modelUID = stringProperty(dev, kAudioDevicePropertyModelUID) ?? ""
 
         var addr = address(kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal)
         var transport = UInt32(0)
         var size = UInt32(MemoryLayout<UInt32>.size)
         AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &transport)
 
-        var kind: OutputDeviceKind
+        // 1. 优先识别 Apple 蓝牙音频产品 ID（用户重命名设备后仍可准确识别）
+        if let appleKind = appleBluetoothKind(from: modelUID) {
+            return (appleKind, name)
+        }
+
+        // 2. 根据设备名 / UID 识别特定 Apple 设备（AirPods / HomePod / Beats）
+        if let namedKind = specificAppleKind(name: name, uid: uid, modelUID: modelUID) {
+            return (namedKind, name)
+        }
+
+        // 3. 按传输类型与数据源分类（模拟 macOS 声音菜单设备识别逻辑）
+        let kind: OutputDeviceKind
         switch transport {
         case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
-            kind = .bluetooth
+            kind = nameLooksLikeSpeaker(name) ? .bluetoothSpeaker : .bluetooth
         case kAudioDeviceTransportTypeUSB:
-            kind = .usb
+            kind = nameLooksLikeHeadphones(name) ? .headphones : .usb
         case kAudioDeviceTransportTypeHDMI:
             kind = .hdmi
-        case kAudioDeviceTransportTypeDisplayPort:
+        case kAudioDeviceTransportTypeDisplayPort, kAudioDeviceTransportTypeThunderbolt:
             kind = .displayPort
         case kAudioDeviceTransportTypeAirPlay:
             kind = .airplay
+        case kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeAutoAggregate:
+            kind = .virtual
         case kAudioDeviceTransportTypeBuiltIn:
-            // 内置：区分扬声器/耳机口
-            kind = builtInDataSourceIsHeadphone(dev) ? .headphones : .builtInSpeaker
+            if builtInDataSourceIsHeadphone(dev)
+                || uid.localizedCaseInsensitiveContains("headphone")
+                || modelUID.localizedCaseInsensitiveContains("headphone")
+                || nameLooksLikeHeadphones(name) {
+                kind = .headphones
+            } else {
+                kind = .builtInSpeaker
+            }
         default:
             kind = .other
-        }
-        // AirPods 名称匹配
-        if name.localizedCaseInsensitiveContains("airpods") {
-            kind = .bluetooth
         }
         return (kind, name)
     }
 
-    private static func builtInDataSourceIsHeadphone(_ dev: AudioDeviceID) -> Bool {
+    /// 解析蓝牙设备的 CoreAudio `kAudioDevicePropertyModelUID`（格式如 `"4C 2014"` 或 `"76 8212"`）识别 Apple 耳机型号。
+    private static func appleBluetoothKind(from modelUID: String) -> OutputDeviceKind? {
+        let tokens = modelUID
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0 == " " || $0 == ":" || $0 == "-" })
+            .map(String.init)
+        guard tokens.count >= 2 else { return nil }
+
+        let vendorToken = tokens[0].lowercased()
+        let productToken = tokens[1].lowercased()
+
+        let productID: UInt32?
+        if vendorToken == "4c" || vendorToken == "004c" || vendorToken == "0x4c" || vendorToken == "0x004c" {
+            let clean = productToken.hasPrefix("0x") ? String(productToken.dropFirst(2)) : productToken
+            productID = UInt32(clean, radix: 16)
+        } else if vendorToken == "76" {
+            productID = UInt32(productToken, radix: 10)
+        } else {
+            return nil
+        }
+
+        guard let pid = productID else { return nil }
+        switch pid {
+        // AirPods Max (Lightning / USB-C)
+        case 0x200A, 0x201F:
+            return .airpodsMax
+        // AirPods Pro (1 / 2 Lightning / 2 USB-C / 3)
+        case 0x200E, 0x2014, 0x2024, 0x2027:
+            return .airpodsPro
+        // AirPods (1 / 2 / 3 / 4 / 4 ANC)
+        case 0x2002, 0x200F, 0x2013, 0x2019, 0x201B:
+            return .airpods
+        // Beats Headphones
+        case 0x2006, 0x2009, 0x200C, 0x2017, 0x2025:
+            return .beatsHeadphones
+        // Beats Earbuds
+        case 0x2005, 0x200B, 0x200D, 0x2010, 0x2011, 0x2012, 0x2016, 0x201C, 0x2026:
+            return .beatsEarbuds
+        default:
+            return nil
+        }
+    }
+
+    private static func specificAppleKind(name: String, uid: String, modelUID: String) -> OutputDeviceKind? {
+        let combined = "\(name) \(uid) \(modelUID)".lowercased()
+        if combined.contains("airpods max") { return .airpodsMax }
+        if combined.contains("airpods pro") { return .airpodsPro }
+        if combined.contains("airpods") { return .airpods }
+        if combined.contains("homepod mini") { return .homepodMini }
+        if combined.contains("homepod") { return .homepod }
+
+        if combined.contains("powerbeats")
+            || combined.contains("studio buds")
+            || combined.contains("fit pro")
+            || combined.contains("beats flex")
+            || combined.contains("beatsx")
+            || combined.contains("solo buds") {
+            return .beatsEarbuds
+        }
+        if combined.contains("beats solo")
+            || combined.contains("beats studio")
+            || combined.contains("beats pro")
+            || combined.contains("beats ep") {
+            return .beatsHeadphones
+        }
+        return nil
+    }
+
+    private static func nameLooksLikeHeadphones(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        let keywords = ["headphone", "headset", "earphone", "earbud", "earbuds", "iem", "耳机", "耳麦", "头戴"]
+        return keywords.contains(where: { lower.contains($0) })
+    }
+
+    private static func nameLooksLikeSpeaker(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        let keywords = ["speaker", "soundbar", "soundlink", "boom", "marshall", "jbl ", "bose mini", "echo ", "音箱", "音响", "低音炮"]
+        return keywords.contains(where: { lower.contains($0) })
+    }
+
+    private static func readOutputDataSource(_ dev: AudioDeviceID) -> UInt32? {
         var addr = address(kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain)
         var sourceID = UInt32(0)
         var size = UInt32(MemoryLayout<UInt32>.size)
         guard AudioObjectHasProperty(dev, &addr),
               AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &sourceID) == noErr else {
-            return false
+            return nil
         }
+        return sourceID
+    }
+
+    private static func builtInDataSourceIsHeadphone(_ dev: AudioDeviceID) -> Bool {
+        guard let sourceID = readOutputDataSource(dev) else { return false }
         // 'hdpn' = headphone
         let hdpn: UInt32 = 0x6864706e
         return sourceID == hdpn
     }
 
-    static func deviceName(_ dev: AudioDeviceID) -> String {
-        var addr = address(kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal)
-        var name: Unmanaged<CFString>?
+    private static func stringProperty(_ dev: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
+        var addr = address(selector, kAudioObjectPropertyScopeGlobal)
+        guard AudioObjectHasProperty(dev, &addr) else { return nil }
+        var val: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        if AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &name) == noErr,
-           let cf = name?.takeRetainedValue() {
+        if AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &val) == noErr,
+           let cf = val?.takeRetainedValue() {
             return cf as String
         }
-        return "Output"
+        return nil
+    }
+
+    static func deviceName(_ dev: AudioDeviceID) -> String {
+        stringProperty(dev, kAudioObjectPropertyName) ?? "Output"
     }
 
     // MARK: - Write
@@ -344,16 +572,18 @@ final class VolumeObserverToken: @unchecked Sendable {
             DispatchQueue.main.async { cb(sample) }
         }
 
-        let selectors: [(AudioObjectPropertySelector, AudioObjectPropertyElement)] = [
-            (kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyElementMain),
-            (kAudioDevicePropertyVolumeScalar, 1),
-            (kAudioDevicePropertyVolumeScalar, 2),
-            (kAudioDevicePropertyMute, kAudioObjectPropertyElementMain),
+        let listeners: [(AudioObjectPropertySelector, AudioObjectPropertyScope, AudioObjectPropertyElement)] = [
+            (kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain),
+            (kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 1),
+            (kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, 2),
+            (kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain),
+            (kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain),
+            (kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain),
         ]
-        for (sel, elem) in selectors {
+        for (sel, scope, elem) in listeners {
             var addr = AudioObjectPropertyAddress(
                 mSelector: sel,
-                mScope: kAudioObjectPropertyScopeOutput,
+                mScope: scope,
                 mElement: elem
             )
             if AudioObjectHasProperty(newDev, &addr),

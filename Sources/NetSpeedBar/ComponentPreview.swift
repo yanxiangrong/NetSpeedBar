@@ -53,6 +53,9 @@ enum PreviewSamples {
         isPresent: true,
         isPoweredOn: true,
         isConnected: true,
+        state: .connected,
+        ipAddress: "192.168.1.42",
+        errorMessage: nil,
         rssi: -54,
         signalBars: 3,
         signalPercent: 72,
@@ -72,6 +75,8 @@ enum PreviewSamples {
         deviceName: "Built-in Speakers",
         volume: 0.65,
         isMuted: false,
+        hasVolumeControl: true,
+        isVolumeSettable: true,
         sampleRate: 48000
     )
 
@@ -133,14 +138,14 @@ enum PreviewLayout {
 /// 因此 General 页预览即菜单栏组合模式的真实效果。
 enum ComponentPreview {
 
-    /// 单个组件的预览图；组件未启用或硬件不可用时返回 nil。
-    static func image(for id: String) -> NSImage? {
+    /// 单个组件的预览图；`ignoreEnabled` 为 false 时，未启用的组件返回 nil（供 General 组合预览使用）。
+    static func image(for id: String, ignoreEnabled: Bool = false) -> NSImage? {
         let s = Settings.shared
         let h = PreviewLayout.menuBarHeight
 
         switch id {
         case "network":
-            guard s.showNetwork else { return nil }
+            guard ignoreEnabled || s.showNetwork else { return nil }
             let ctx = ComponentRenderer.NetworkContext(
                 upSpeed: PreviewSamples.networkUpSpeed,
                 downSpeed: PreviewSamples.networkDownSpeed,
@@ -149,7 +154,7 @@ enum ComponentPreview {
             return ComponentRenderer.renderNetwork(ctx: ctx, menuBarHeight: h)
 
         case "cpu":
-            guard s.showCPU else { return nil }
+            guard ignoreEnabled || s.showCPU else { return nil }
             if s.cpuDisplayMode == .coreGrid {
                 let ctx = ComponentRenderer.CPUContext(usage: 0, perCoreUsage: PreviewSamples.cpuPerCoreUsage)
                 return ComponentRenderer.renderCoreGrid(ctx: ctx, menuBarHeight: h)
@@ -158,36 +163,36 @@ enum ComponentPreview {
             return ComponentRenderer.renderCPU(ctx: ctx, menuBarHeight: h)
 
         case "power":
-            guard s.showPower else { return nil }
+            guard ignoreEnabled || s.showPower else { return nil }
             return ComponentRenderer.renderPower(ctx: PreviewSamples.power, menuBarHeight: h).image
 
         case "clock":
-            guard s.showClock else { return nil }
+            guard ignoreEnabled || s.showClock else { return nil }
             return ComponentRenderer.renderClock(text: PreviewSamples.clockText(), menuBarHeight: h)
 
         case "wifi":
-            guard s.showWiFi else { return nil }
+            guard ignoreEnabled || s.showWiFi else { return nil }
             let ctx = ComponentRenderer.WiFiContext(sample: PreviewSamples.wifi)
             return ComponentRenderer.renderWiFi(ctx: ctx, menuBarHeight: h)
 
         case "volume":
-            guard s.showVolume else { return nil }
+            guard ignoreEnabled || s.showVolume else { return nil }
             let ctx = ComponentRenderer.VolumeContext(sample: PreviewSamples.volume)
             return ComponentRenderer.renderVolume(ctx: ctx, menuBarHeight: h)
 
         case "proxy":
-            guard s.showProxy else { return nil }
+            guard ignoreEnabled || s.showProxy else { return nil }
             let ctx = ComponentRenderer.ProxyContext(status: PreviewSamples.proxy)
             return ComponentRenderer.renderProxy(ctx: ctx, menuBarHeight: h)
 
         case "ime":
-            guard s.showIME else { return nil }
+            guard ignoreEnabled || s.showIME else { return nil }
             let ctx = ComponentRenderer.IMEContext(sample: PreviewSamples.ime, systemIcon: IMEMonitor.currentIconImage())
             return ComponentRenderer.renderIME(ctx: ctx, menuBarHeight: h)
 
         case "nowPlaying":
-            guard s.showNowPlaying else { return nil }
-            let ctx = ComponentRenderer.NowPlayingContext(sample: PreviewSamples.nowPlaying)
+            guard ignoreEnabled || s.showNowPlaying else { return nil }
+            let ctx = ComponentRenderer.NowPlayingContext(sample: PreviewSamples.nowPlaying, freezeScroll: true)
             return ComponentRenderer.renderNowPlaying(ctx: ctx, menuBarHeight: h).image
 
         default:
@@ -203,8 +208,10 @@ enum ComponentPreview {
         let gap = Settings.shared.sectionGap
 
         var images: [NSImage] = []
+        var allTemplate = true
         for id in Settings.shared.componentOrder {
             if let image = image(for: id) {
+                if !image.isTemplate { allTemplate = false }
                 images.append(image)
             }
         }
@@ -216,14 +223,13 @@ enum ComponentPreview {
             if i < images.count - 1 { x += gap }
         }
 
-        return NSImage(size: NSSize(width: ceil(x), height: h), flipped: false) { _ in
+        return ComponentRenderer.makeBitmapImage(size: NSSize(width: ceil(x), height: h), isTemplate: allTemplate) {
             var cursor: CGFloat = 0
             for (i, image) in images.enumerated() {
                 image.draw(at: NSPoint(x: cursor, y: 0), from: .zero, operation: .sourceOver, fraction: 1.0)
                 cursor += image.size.width
                 if i < images.count - 1 { cursor += gap }
             }
-            return true
         }
     }
 }

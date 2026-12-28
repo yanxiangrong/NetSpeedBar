@@ -100,10 +100,6 @@ final class ClockSettingsView: SettingsFormView {
     }
 
     override func updatePreview() {
-        guard Settings.shared.showClock else {
-            setPreviewMessage(L("Not available"))
-            return
-        }
         setPreviewImage(ComponentRenderer.renderClock(text: PreviewSamples.clockText(), menuBarHeight: PreviewLayout.menuBarHeight))
     }
 

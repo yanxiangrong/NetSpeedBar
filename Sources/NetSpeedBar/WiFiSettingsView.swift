@@ -155,10 +155,6 @@ final class WiFiSettingsView: SettingsFormView {
     }
 
     override func updatePreview() {
-        guard Settings.shared.showWiFi else {
-            setPreviewMessage(L("Not available"))
-            return
-        }
         let ctx = ComponentRenderer.WiFiContext(sample: PreviewSamples.wifi)
         setPreviewImage(ComponentRenderer.renderWiFi(ctx: ctx, menuBarHeight: PreviewLayout.menuBarHeight))
     }

@@ -72,10 +72,19 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var latestPowerSample: PowerSample?
     private var powerHasBattery: Bool = PowerMonitor.hasBattery
     private var powerSourceRunLoop: CFRunLoopSource?
-    /// 缓存的低电量模式状态（低频轮询更新，用于电池填充变橙）
-    private var lowPowerModeOn: Bool = false
-    private var lowPowerTickCount: Int = 0
+    /// 缓存的低电量模式状态（由 NSProcessInfoPowerStateDidChange 通知实时更新）
+    private var lowPowerModeOn: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     private var imeTickCount: Int = 0
+    private var lastNowPlayingProgressRender: CFAbsoluteTime = 0
+    private var lastRenderedSymbols: (up: String, down: String)?
+
+    // 分组件位图缓存与脏标记：合并模式下仅重绘数据发生变化的组件
+    private var cachedSegments: [String: (image: NSImage, isTemplate: Bool)] = [:]
+    private var dirtyComponents: Set<String> = []
+    private var combinedNeedsComposite: Bool = true
+    private var lastMenuBarHeight: CGFloat = 0
+    private var lastBackingScale: CGFloat = 0
+    private var lastAppearanceName: NSAppearance.Name?
 
     // Clock
     private let clockFormatter = ClockFormatter()
@@ -86,6 +95,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var latestWiFiSample: WiFiSample?
     private var wifiHasHardware: Bool = WiFiMonitor.hasWiFi
     private var wifiEventMonitor: WiFiEventMonitor?
+    private var wifiConnectingTimer: Timer?
+    private var wifiAnimPhase: Int = 0
+    private var wifiGraceRecheckWork: DispatchWorkItem?
 
     // Volume
     private var latestVolumeSample: VolumeSample?
@@ -108,8 +120,27 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let audioRingBuffer = AudioRingBuffer(capacity: 16384)
     private let audioFFTAnalyzer = AudioFFTAnalyzer()
     private var visualizerTimer: Timer?
+    private var visualizerInterval: Double = 0
+    private var audioVisualizerInLowPower: Bool = false
+    private var audioSilentSince: CFAbsoluteTime = 0
     private var lastVisualizerValues: [Float] = []
     private var lastAudioVisualizerVisible: Bool?
+
+    // GPU CALayer 原生覆盖视图：
+    // 1. CoreGridView 提供 0.25s easeOut 过渡动画，更新不触发 button.image 重绘
+    // 2. SpectrumView 走 GPU CALayer 合成，60fps 更新不触发 NSStatusItem _updateReplicants 快照风暴
+    private let coreGridView = CoreGridView()
+    private let spectrumView = SpectrumView()
+    private var coreGridBlocks: [BlockLayout] = []
+    private var coreGridWidth: CGFloat = 0
+    private var coreGridIsGradient: Bool = false
+    private var coreGridConfigKey: String = ""
+    private var spectrumWidth: CGFloat = 0
+    private var spectrumConfigKey: String = ""
+    private var lastCombinedCoreGridOffset: CGFloat?
+    private var lastCombinedSpectrumOffset: CGFloat?
+    private var lastCombinedImageWidth: CGFloat = 0
+    private var isShutDown: Bool = false
 
     // 组件宽度记忆：防止数字宽度变化导致菜单栏抽动，锁定为历史最大宽度
     private var lockedWidths: [String: CGFloat] = [:]
@@ -132,25 +163,43 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             self, selector: #selector(settingsChanged),
             name: .settingsDidChange, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(powerStateDidChange),
+            name: .NSProcessInfoPowerStateDidChange, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screenParametersDidChange),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil
+        )
 
         setupPowerSourceNotification()
     }
 
-    deinit {
-        timer?.invalidate()
-        blinkTimer?.invalidate()
-        scrollTimer?.invalidate()
+    func shutdown() {
+        guard !isShutDown else { return }
+        isShutDown = true
+        timer?.invalidate(); timer = nil
+        blinkTimer?.invalidate(); blinkTimer = nil
+        scrollTimer?.invalidate(); scrollTimer = nil
+        nowPlayingHideWork?.cancel(); nowPlayingHideWork = nil
+        wifiConnectingTimer?.invalidate(); wifiConnectingTimer = nil
+        wifiGraceRecheckWork?.cancel(); wifiGraceRecheckWork = nil
         stopVisualizerTimer()
         audioTapManager?.stop()
         proxyMonitor?.stop()
         volumeObserver?.stop()
         wifiEventMonitor?.stop()
-        if let token = imeObserver { IMEMonitor.removeObserver(token) }
+        if let token = imeObserver { IMEMonitor.removeObserver(token); imeObserver = nil }
         NowPlayingMonitor.stop()
         NotificationCenter.default.removeObserver(self)
         if let src = powerSourceRunLoop {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .defaultMode)
+            powerSourceRunLoop = nil
         }
+    }
+
+    deinit {
+        shutdown()
     }
 
     // MARK: - Status Items
@@ -198,6 +247,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func removeAllStatusItems() {
+        coreGridView.removeFromSuperview()
+        spectrumView.removeFromSuperview()
+        lastCombinedCoreGridOffset = nil
+        lastCombinedSpectrumOffset = nil
         for item in [mainStatusItem, networkStatusItem, cpuStatusItem, powerStatusItem,
                      clockStatusItem, wifiStatusItem, volumeStatusItem, proxyStatusItem, imeStatusItem, audioVisualizerStatusItem, nowPlayingStatusItem] {
             if let item = item { NSStatusBar.system.removeStatusItem(item) }
@@ -324,6 +377,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                     if settings.proxyHideWhenOffline && wasVisible != self.proxyVisible {
                         self.rebuildStatusItems()
                     }
+                    self.markDirty("proxy")
                     self.renderStatusBar()
                 }
                 proxyMonitor = monitor
@@ -344,23 +398,94 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             guard let self = self else { return }
             self.latestVolumeSample = sample
             self.volumeHasDevice = (sample != nil)
+            self.markDirty("volume")
             self.renderStatusBar()
         }
     }
 
-    /// Wi-Fi 事件监听：用 CoreWLAN 事件（电源/连接/RSSI）替代定时轮询
+    /// Wi-Fi 事件监听：用 CoreWLAN + SCDynamicStore + NWPathMonitor 事件替代定时轮询
     private func setupWiFiMonitorIfNeeded() {
         wifiEventMonitor?.stop()
         wifiEventMonitor = nil
+        wifiConnectingTimer?.invalidate()
+        wifiConnectingTimer = nil
+        wifiGraceRecheckWork?.cancel()
+        wifiGraceRecheckWork = nil
         guard Settings.shared.showWiFi, WiFiMonitor.hasWiFi else { return }
         let monitor = WiFiEventMonitor { [weak self] in
-            guard let self = self else { return }
-            self.latestWiFiSample = WiFiMonitor.snapshot()
-            self.renderStatusBar()
+            self?.refreshWiFiState()
         }
         monitor.start()
         wifiEventMonitor = monitor
         latestWiFiSample = WiFiMonitor.snapshot()
+        updateWiFiStateTimers()
+    }
+
+    private func refreshWiFiState() {
+        guard !isShutDown else { return }
+        latestWiFiSample = WiFiMonitor.snapshot()
+        updateWiFiStateTimers()
+        markDirty("wifi")
+        renderStatusBar()
+    }
+
+    private func updateWiFiStateTimers() {
+        guard wifiVisible, let sample = latestWiFiSample else {
+            wifiConnectingTimer?.invalidate()
+            wifiConnectingTimer = nil
+            wifiAnimPhase = 0
+            wifiGraceRecheckWork?.cancel()
+            wifiGraceRecheckWork = nil
+            return
+        }
+
+        if sample.state == .connecting {
+            if wifiConnectingTimer == nil {
+                let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+                    guard let self = self, !self.isShutDown else { return }
+                    self.wifiAnimPhase = (self.wifiAnimPhase + 1) % 4
+                    self.latestWiFiSample = WiFiMonitor.snapshot()
+                    if self.latestWiFiSample?.state != .connecting {
+                        self.updateWiFiStateTimers()
+                    }
+                    self.markDirty("wifi")
+                    self.renderStatusBar()
+                }
+                RunLoop.main.add(t, forMode: .common)
+                wifiConnectingTimer = t
+            }
+        } else {
+            wifiConnectingTimer?.invalidate()
+            wifiConnectingTimer = nil
+            wifiAnimPhase = 0
+        }
+
+        // 在刚开机、刚连上 IP 或连接失败 TTL 期间安排一次延迟复检，避免缺少系统事件时漏掉状态转换
+        wifiGraceRecheckWork?.cancel()
+        wifiGraceRecheckWork = nil
+        let recheckDelay: TimeInterval?
+        switch sample.state {
+        case .connected, .disconnected:
+            recheckDelay = 2.3
+        case .warning(.connectFailed):
+            recheckDelay = 12.3
+        default:
+            recheckDelay = nil
+        }
+        if let delay = recheckDelay {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, !self.isShutDown else { return }
+                let updated = WiFiMonitor.snapshot()
+                if updated?.state != self.latestWiFiSample?.state {
+                    self.latestWiFiSample = updated
+                    self.updateWiFiStateTimers()
+                    self.markDirty("wifi")
+                    self.renderStatusBar()
+                }
+            }
+            wifiGraceRecheckWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
 
     /// 输入法监听：监听系统输入法切换的分布式通知
@@ -370,6 +495,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         imeObserver = IMEMonitor.addObserver { [weak self] in
             guard let self = self else { return }
             self.latestIMESample = IMEMonitor.snapshot()
+            self.markDirty("ime")
             self.renderStatusBar()
         }
         latestIMESample = IMEMonitor.snapshot()
@@ -387,6 +513,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let isPlaying = sample?.isPlaying == true
         if isPlaying || latestNowPlayingSample == nil {
             latestNowPlayingSample = sample
+            lastNowPlayingProgressRender = CFAbsoluteTimeGetCurrent()
+            markDirty("nowPlaying")
             renderStatusBar()
             return
         }
@@ -396,6 +524,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             guard let self = self else { return }
             self.nowPlayingHideWork = nil
             self.latestNowPlayingSample = pending
+            self.markDirty("nowPlaying")
             self.renderStatusBar()
         }
         nowPlayingHideWork = work
@@ -446,7 +575,46 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         displayPowerCharging = sample.isCharging
         displayPowerAdapterConnected = sample.isAdapterConnected
         displayPowerPercentage = sample.percentage
+        markDirty("power")
         renderStatusBar()
+    }
+
+    @objc private func powerStateDidChange() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let enabled = PowerMonitor.isLowPowerMode()
+            if enabled != self.lowPowerModeOn {
+                self.lowPowerModeOn = enabled
+                self.markDirty("power")
+                self.renderStatusBar()
+            }
+        }
+    }
+
+    @objc private func screenParametersDidChange() {
+        ComponentRenderer.invalidateScreenCache()
+        markAllDirty()
+        renderStatusBar()
+    }
+
+    private func markDirty(_ id: String) {
+        dirtyComponents.insert(id)
+        combinedNeedsComposite = true
+    }
+
+    private func markAllDirty() {
+        cachedSegments.removeAll()
+        dirtyComponents = ["network", "cpu", "power", "clock", "wifi", "volume", "proxy", "ime", "audioVisualizer", "nowPlaying"]
+        combinedNeedsComposite = true
+    }
+
+    private func applyImage(_ image: NSImage, to button: NSStatusBarButton?) {
+        guard let button = button else { return }
+        button.image = image
+        // 仅在 title 非空时才清空，避免每帧触发 NSStatusItem _adjustLength / AutoLayout
+        if !button.title.isEmpty {
+            button.title = ""
+        }
     }
 
     // MARK: - Timers
@@ -500,6 +668,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: sampleInterval, repeats: true) { [weak self] _ in
             self?.update()
         }
+        timer?.tolerance = sampleInterval * 0.1
     }
 
     private func initCPUSnapshots() {
@@ -575,23 +744,27 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         cpuTickCount += 1
 
-        if powerVisible {
-            if let sample = PowerMonitor.snapshot() {
+        // 电池功率仅在显示周期到期时采样（避免 blinkActive 0.25s 带来 20x IOKit 过采样）
+        powerTickCount += 1
+        var updatePower = false
+        if powerTickCount >= powerDisplayEveryN {
+            powerTickCount = 0
+            if powerVisible, let sample = PowerMonitor.snapshot() {
                 latestPowerSample = sample
                 recentPowerWatts.append(sample.watts(for: settings.powerMetric))
                 // 滑动平均：保留最近 3 次采样
                 if recentPowerWatts.count > 3 {
                     recentPowerWatts.removeFirst(recentPowerWatts.count - 3)
                 }
-            }
-            // 低电量模式状态低频刷新（约每 10s）
-            lowPowerTickCount += 1
-            if lowPowerTickCount >= max(1, Int(10.0 / sampleInterval)) {
-                lowPowerTickCount = 0
-                lowPowerModeOn = PowerMonitor.isLowPowerMode()
+                let fallback = sample.watts(for: settings.powerMetric)
+                let avg = recentPowerWatts.isEmpty ? fallback : recentPowerWatts.reduce(0, +) / Double(recentPowerWatts.count)
+                displayPowerWatts = avg
+                displayPowerPercentage = sample.percentage
+                displayPowerCharging = sample.isCharging
+                displayPowerAdapterConnected = sample.isAdapterConnected
+                updatePower = true
             }
         }
-        powerTickCount += 1
 
         // Wi-Fi 由 CoreWLAN 事件驱动（见 setupWiFiMonitorIfNeeded），不在此轮询
 
@@ -623,12 +796,19 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
         }
 
-        // Now Playing：helper 推送状态更新；播放中每个 tick 重绘，推动进度条平滑前移
+        // Now Playing：helper 推送状态更新；播放中按需推进进度条/时间（非滚动模式无需 4Hz 狂刷）
         var updateNowPlaying = false
         if settings.showNowPlaying,
            nowPlayingVisible,
            (latestNowPlayingSample?.isPlaying ?? false) {
-            updateNowPlaying = true
+            let now = CFAbsoluteTimeGetCurrent()
+            let hasTimes = settings.nowPlayingShowProgress &&
+                (settings.nowPlayingLeftTime != .hidden || settings.nowPlayingRightTime != .hidden)
+            let minInterval: TimeInterval = hasTimes ? 0.5 : 1.0
+            if now - lastNowPlayingProgressRender >= minInterval {
+                lastNowPlayingProgressRender = now
+                updateNowPlaying = true
+            }
         }
 
         let updateDisplay = tickCount >= displayEveryN
@@ -642,40 +822,45 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         let updateCPU = cpuTickCount >= cpuDisplayEveryN
+        var cpuNeedsBitmapRender = false
         if updateCPU {
             cpuTickCount = 0
             if settings.cpuDisplayMode == .coreGrid {
                 if let first = previousPerCoreSnapshot, let last = accPerCoreSnapshots.last {
                     displayPerCoreUsage = CPUMonitor.perCoreUsage(previous: first, current: last)
                     previousPerCoreSnapshot = last
+                    // 若 CoreGridView 已配置且已挂载，直接通过 CALayer 过渡动画更新（0.25s easeOut）
+                    if settings.showCPU, coreGridView.superview != nil, !coreGridBlocks.isEmpty,
+                       coreGridBlocks.count == displayPerCoreUsage.count {
+                        coreGridView.update(
+                            usages: displayPerCoreUsage,
+                            blocks: coreGridBlocks,
+                            isGradient: coreGridIsGradient,
+                            animated: true
+                        )
+                    } else {
+                        cpuNeedsBitmapRender = true
+                    }
                 }
                 accPerCoreSnapshots.removeAll()
             } else {
                 if let first = previousCPUSnapshot, let last = accCPUSnapshots.last {
                     displayCPUUsage = CPUMonitor.usage(previous: first, current: last)
                     previousCPUSnapshot = last
+                    cpuNeedsBitmapRender = true
                 }
                 accCPUSnapshots.removeAll()
             }
         }
 
-        var updatePower = false
-        if powerTickCount >= powerDisplayEveryN {
-            powerTickCount = 0
-            if powerVisible, let sample = latestPowerSample {
-                let fallback = sample.watts(for: settings.powerMetric)
-                let avg = recentPowerWatts.isEmpty ? fallback : recentPowerWatts.reduce(0, +) / Double(recentPowerWatts.count)
-                displayPowerWatts = avg
-                displayPowerPercentage = sample.percentage
-                displayPowerCharging = sample.isCharging
-                displayPowerAdapterConnected = sample.isAdapterConnected
-                updatePower = true
-            }
-        }
+        if updateDisplay { markDirty("network") }
+        if cpuNeedsBitmapRender { markDirty("cpu") }
+        if updatePower { markDirty("power") }
+        if updateClock { markDirty("clock") }
+        if updateIME { markDirty("ime") }
+        if updateNowPlaying { markDirty("nowPlaying") }
 
-        if settings.blinkActive {
-            // blink timer handles rendering
-        } else if updateDisplay || updateCPU || updatePower || updateClock || updateIME || updateNowPlaying {
+        if updateDisplay || cpuNeedsBitmapRender || updatePower || updateClock || updateIME || updateNowPlaying {
             renderStatusBar()
         }
 
@@ -712,7 +897,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             smoothDownFreq = 0
             downPhase = .nan
         }
-        renderStatusBar()
+        // 仅在闪烁符号实际发生变化时才标脏并重绘，静止/无流量时零渲染开销
+        let symbols = resolveSymbols()
+        if lastRenderedSymbols?.up != symbols.up || lastRenderedSymbols?.down != symbols.down {
+            markDirty("network")
+            renderStatusBar()
+        }
     }
 
     private func startBlinkTimer() {
@@ -740,13 +930,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private static let scrollTickInterval: Double = 1.0 / 30.0
 
     @objc private func scrollTick() {
+        markDirty("nowPlaying")
         renderStatusBar()
     }
 
     private func updateScrollTimer() {
-        let shouldRun = Settings.shared.nowPlayingOverflow == .scroll
-            && nowPlayingVisible
-            && (latestNowPlayingSample?.isPlaying ?? false)
+        let shouldRun = nowPlayingVisible
+            && ComponentRenderer.nowPlayingNeedsScroll(sample: latestNowPlayingSample)
         if shouldRun {
             guard scrollTimer == nil else { return }
             scrollTimer = Timer.scheduledTimer(
@@ -831,7 +1021,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private var wifiContext: ComponentRenderer.WiFiContext {
-        ComponentRenderer.WiFiContext(sample: latestWiFiSample)
+        ComponentRenderer.WiFiContext(sample: latestWiFiSample, connectingPhase: wifiAnimPhase)
     }
 
     private var volumeContext: ComponentRenderer.VolumeContext {
@@ -851,7 +1041,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func renderNetworkImage(menuBarHeight: CGFloat) -> NSImage {
-        ComponentRenderer.renderNetwork(ctx: networkContext, menuBarHeight: menuBarHeight)
+        let symbols = resolveSymbols()
+        lastRenderedSymbols = symbols
+        let ctx = ComponentRenderer.NetworkContext(
+            upSpeed: displayUploadSpeed,
+            downSpeed: displayDownloadSpeed,
+            symbols: symbols
+        )
+        return ComponentRenderer.renderNetwork(ctx: ctx, menuBarHeight: menuBarHeight)
     }
 
     private func renderCPUImage(menuBarHeight: CGFloat) -> (NSImage, Bool)? {
@@ -904,85 +1101,217 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         ComponentRenderer.renderNowPlaying(ctx: nowPlayingContext, menuBarHeight: menuBarHeight)
     }
 
+    // MARK: - CALayer Overlays (CoreGridView & SpectrumView)
+
+    private func emptyPlaceholderImage(width: CGFloat, height: CGFloat) -> NSImage {
+        let img = NSImage(size: NSSize(width: max(1, ceil(width)), height: height))
+        img.isTemplate = true
+        return img
+    }
+
+    private func currentCoreCount() -> Int {
+        if !displayPerCoreUsage.isEmpty { return displayPerCoreUsage.count }
+        let topo = CPUMonitor.topology
+        return max(1, topo.pCoreCount + topo.eCoreCount)
+    }
+
+    private func ensureCoreGridConfigured(menuBarHeight: CGFloat) {
+        let settings = Settings.shared
+        let count = currentCoreCount()
+        let key = "\(count)|\(menuBarHeight)|\(settings.coreGridRows)|\(settings.cpuPCoreWidth)|\(settings.cpuECoreWidth)|\(settings.coreColorStyle.rawValue)"
+        guard key != coreGridConfigKey else { return }
+        coreGridConfigKey = key
+        let layout = ComponentRenderer.coreGridLayout(coreCount: count, menuBarHeight: menuBarHeight)
+        coreGridBlocks = layout.blocks
+        coreGridWidth = ceil(layout.gridWidth)
+        coreGridIsGradient = layout.isGradient
+        coreGridView.configure(
+            coreCount: count,
+            blocks: layout.blocks,
+            menuBarHeight: menuBarHeight,
+            isGradient: layout.isGradient
+        )
+        let usages = displayPerCoreUsage.count == count ? displayPerCoreUsage : Array(repeating: 0, count: count)
+        coreGridView.update(usages: usages, blocks: layout.blocks, isGradient: layout.isGradient, animated: false)
+    }
+
+    private func ensureSpectrumConfigured(menuBarHeight: CGFloat) {
+        let settings = Settings.shared
+        let style = settings.audioVisualizerStyle
+        let colorMode = settings.audioVisualizerColorMode
+        let bands = settings.audioVisualizerBands
+        let reqWidth = settings.audioVisualizerWidth
+        let key = "\(menuBarHeight)|\(style.rawValue)|\(colorMode.rawValue)|\(bands)|\(reqWidth)"
+        guard key != spectrumConfigKey else { return }
+        spectrumConfigKey = key
+        spectrumWidth = ceil(SpectrumView.actualWidth(for: reqWidth, style: style, bandCount: bands))
+        spectrumView.configure(
+            width: reqWidth,
+            height: menuBarHeight,
+            style: style,
+            colorMode: colorMode,
+            bandCount: bands
+        )
+        if !lastVisualizerValues.isEmpty {
+            spectrumView.update(values: lastVisualizerValues, animated: false)
+        }
+    }
+
+    private func imageOriginX(in button: NSStatusBarButton, imageWidth: CGFloat) -> CGFloat {
+        button.layoutSubtreeIfNeeded()
+        if let cell = button.cell as? NSButtonCell {
+            let rect = cell.imageRect(forBounds: button.bounds)
+            if rect.width > 0 {
+                return round(rect.minX + (rect.width - imageWidth) / 2)
+            }
+        }
+        return round((button.bounds.width - imageWidth) / 2)
+    }
+
+    private func attachOverlay(_ view: NSView, to button: NSStatusBarButton?, x: CGFloat, width: CGFloat, height: CGFloat) {
+        guard let button = button else {
+            view.removeFromSuperview()
+            return
+        }
+        if view.superview !== button {
+            view.removeFromSuperview()
+            button.addSubview(view)
+        }
+        let y = round((button.bounds.height - height) / 2)
+        let target = NSRect(x: x, y: y, width: width, height: height)
+        if view.frame != target {
+            view.frame = target
+        }
+    }
+
+    private func repositionCombinedOverlays(menuBarHeight: CGFloat) {
+        guard let button = mainStatusItem?.button else { return }
+        let baseX = imageOriginX(in: button, imageWidth: lastCombinedImageWidth)
+        if let off = lastCombinedCoreGridOffset {
+            attachOverlay(coreGridView, to: button, x: baseX + off, width: coreGridWidth, height: menuBarHeight)
+        } else {
+            coreGridView.removeFromSuperview()
+        }
+        if let off = lastCombinedSpectrumOffset {
+            attachOverlay(spectrumView, to: button, x: baseX + off, width: spectrumWidth, height: menuBarHeight)
+        } else {
+            spectrumView.removeFromSuperview()
+        }
+    }
+
     private func renderStatusBar() {
         let t0 = CFAbsoluteTimeGetCurrent()
         let settings = Settings.shared
         let showCPU = settings.showCPU
         let menuBarHeight = NSStatusBar.system.thickness
+        let backingScale = ComponentRenderer.currentBackingScale
+        let appearanceName = NSApp?.effectiveAppearance.name
+
+        if menuBarHeight != lastMenuBarHeight || backingScale != lastBackingScale || appearanceName != lastAppearanceName {
+            lastMenuBarHeight = menuBarHeight
+            lastBackingScale = backingScale
+            lastAppearanceName = appearanceName
+            markAllDirty()
+        }
 
         if settings.separateComponents {
-            if networkVisible {
+            lastCombinedCoreGridOffset = nil
+            lastCombinedSpectrumOffset = nil
+
+            if networkVisible && dirtyComponents.contains("network") {
                 let netImage = lockedImage(id: "network", image: renderNetworkImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
                 netImage.isTemplate = true
-                networkStatusItem?.button?.image = netImage
-                networkStatusItem?.button?.title = ""
+                applyImage(netImage, to: networkStatusItem?.button)
             }
 
-            if showCPU, let (cpuImg, isTemplate) = renderCPUImage(menuBarHeight: menuBarHeight) {
-                let cpuImage = lockedImage(id: "cpu", image: cpuImg, menuBarHeight: menuBarHeight)
-                cpuImage.isTemplate = isTemplate
-                cpuStatusItem?.button?.image = cpuImage
-                cpuStatusItem?.button?.title = ""
+            if showCPU {
+                if settings.cpuDisplayMode == .coreGrid {
+                    let prevKey = coreGridConfigKey
+                    ensureCoreGridConfigured(menuBarHeight: menuBarHeight)
+                    if let item = cpuStatusItem, let button = item.button {
+                        if prevKey != coreGridConfigKey || button.image?.size.width != coreGridWidth {
+                            applyImage(emptyPlaceholderImage(width: coreGridWidth, height: menuBarHeight), to: button)
+                        }
+                        let x = imageOriginX(in: button, imageWidth: coreGridWidth)
+                        attachOverlay(coreGridView, to: button, x: x, width: coreGridWidth, height: menuBarHeight)
+                        if dirtyComponents.contains("cpu") && !displayPerCoreUsage.isEmpty {
+                            coreGridView.update(usages: displayPerCoreUsage, blocks: coreGridBlocks, isGradient: coreGridIsGradient, animated: true)
+                        }
+                    }
+                } else {
+                    coreGridView.removeFromSuperview()
+                    if dirtyComponents.contains("cpu"), let (cpuImg, isTemplate) = renderCPUImage(menuBarHeight: menuBarHeight) {
+                        let cpuImage = lockedImage(id: "cpu", image: cpuImg, menuBarHeight: menuBarHeight)
+                        cpuImage.isTemplate = isTemplate
+                        applyImage(cpuImage, to: cpuStatusItem?.button)
+                    }
+                }
+            } else {
+                coreGridView.removeFromSuperview()
             }
 
-            if powerVisible {
+            if powerVisible && dirtyComponents.contains("power") {
                 let (powerImg, isTemplate) = renderPowerImage(menuBarHeight: menuBarHeight)
                 let powerImage = lockedImage(id: "power", image: powerImg, menuBarHeight: menuBarHeight)
                 powerImage.isTemplate = isTemplate
-                powerStatusItem?.button?.image = powerImage
-                powerStatusItem?.button?.title = ""
+                applyImage(powerImage, to: powerStatusItem?.button)
             }
 
-            if clockVisible, let item = clockStatusItem {
+            if clockVisible && dirtyComponents.contains("clock"), let item = clockStatusItem {
                 let img = lockedImage(id: "clock", image: renderClockImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
                 img.isTemplate = true
-                item.button?.image = img
-                item.button?.title = ""
+                applyImage(img, to: item.button)
             }
-            if wifiVisible, let item = wifiStatusItem {
+            if wifiVisible && dirtyComponents.contains("wifi"), let item = wifiStatusItem {
                 let img = lockedImage(id: "wifi", image: renderWiFiImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
                 img.isTemplate = true
-                item.button?.image = img
-                item.button?.title = ""
+                applyImage(img, to: item.button)
             }
-            if volumeVisible, let item = volumeStatusItem {
+            if volumeVisible && dirtyComponents.contains("volume"), let item = volumeStatusItem {
                 let img = lockedImage(id: "volume", image: renderVolumeImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
                 img.isTemplate = true
-                item.button?.image = img
-                item.button?.title = ""
+                applyImage(img, to: item.button)
             }
-            if proxyVisible, let item = proxyStatusItem {
+            if proxyVisible && dirtyComponents.contains("proxy"), let item = proxyStatusItem {
                 let img = lockedImage(id: "proxy", image: renderProxyImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
                 img.isTemplate = true
-                item.button?.image = img
-                item.button?.title = ""
+                applyImage(img, to: item.button)
             }
-            if imeVisible, let item = imeStatusItem {
+            if imeVisible && dirtyComponents.contains("ime"), let item = imeStatusItem {
                 let img = lockedImage(id: "ime", image: renderIMEImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight, align: .center)
                 img.isTemplate = true
-                item.button?.image = img
-                item.button?.title = ""
+                applyImage(img, to: item.button)
             }
-            if audioVisualizerVisible, let item = audioVisualizerStatusItem {
-                let (img, isTemplate) = renderAudioVisualizerImage(menuBarHeight: menuBarHeight)
-                img.isTemplate = isTemplate
-                item.button?.image = img
-                item.button?.title = ""
+            if audioVisualizerVisible {
+                let prevKey = spectrumConfigKey
+                ensureSpectrumConfigured(menuBarHeight: menuBarHeight)
+                if let item = audioVisualizerStatusItem, let button = item.button {
+                    if prevKey != spectrumConfigKey || button.image?.size.width != spectrumWidth {
+                        applyImage(emptyPlaceholderImage(width: spectrumWidth, height: menuBarHeight), to: button)
+                    }
+                    let x = imageOriginX(in: button, imageWidth: spectrumWidth)
+                    attachOverlay(spectrumView, to: button, x: x, width: spectrumWidth, height: menuBarHeight)
+                    if dirtyComponents.contains("audioVisualizer") && !lastVisualizerValues.isEmpty {
+                        spectrumView.update(values: lastVisualizerValues, animated: false)
+                    }
+                }
+            } else {
+                spectrumView.removeFromSuperview()
             }
             if let item = nowPlayingStatusItem {
                 // 播放/空闲只切换可见性，不重建 status item（重建会让整条菜单栏闪没）
                 let visible = nowPlayingVisible
                 if item.isVisible != visible { item.isVisible = visible }
-                if visible {
+                if visible && dirtyComponents.contains("nowPlaying") {
                     let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
                     let locked = lockNowPlayingImage(npImage, menuBarHeight: menuBarHeight)
                     locked.isTemplate = isTemplate
-                    item.button?.image = locked
-                    item.button?.title = ""
-                } else if item.button?.image != nil {
+                    applyImage(locked, to: item.button)
+                } else if !visible && item.button?.image != nil {
                     item.button?.image = nil
                 }
             }
+            dirtyComponents.removeAll()
         } else {
             renderCombined(menuBarHeight: menuBarHeight, showCPU: showCPU)
         }
@@ -1018,13 +1347,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             return image
         }
         let dx = align == .center ? (locked - current) / 2 : (locked - current)
-        // 对齐绘制到更宽的画布
-        let padded = NSImage(size: NSSize(width: ceil(locked), height: menuBarHeight), flipped: false) { _ in
+        // 对齐绘制到更宽的位图画布
+        return ComponentRenderer.makeBitmapImage(
+            size: NSSize(width: ceil(locked), height: menuBarHeight),
+            isTemplate: image.isTemplate
+        ) {
             image.draw(at: NSPoint(x: dx, y: 0), from: .zero, operation: .sourceOver, fraction: 1.0)
-            return true
         }
-        padded.isTemplate = image.isTemplate
-        return padded
     }
 
     private enum LockAlign { case right, center }
@@ -1041,85 +1370,151 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         var segments: [RenderSegment] = []
         var allTemplate = true
+        var anyReRendered = false
+        var hasCoreGrid = false
+        var hasSpectrum = false
+
+        func cachedOrRender(_ id: String, produce: () -> (image: NSImage, isTemplate: Bool)?) {
+            if !dirtyComponents.contains(id), let cached = cachedSegments[id] {
+                if !cached.isTemplate { allTemplate = false }
+                segments.append(RenderSegment(id: id, image: cached.image, width: cached.image.size.width))
+                return
+            }
+            guard let rendered = produce() else {
+                cachedSegments.removeValue(forKey: id)
+                return
+            }
+            rendered.image.isTemplate = rendered.isTemplate
+            cachedSegments[id] = rendered
+            if !rendered.isTemplate { allTemplate = false }
+            segments.append(RenderSegment(id: id, image: rendered.image, width: rendered.image.size.width))
+            anyReRendered = true
+        }
 
         for id in settings.componentOrder {
             switch id {
             case "network":
                 guard networkVisible else { continue }
-                let netImage = lockedImage(id: "network", image: renderNetworkImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
-                segments.append(RenderSegment(id: id, image: netImage, width: netImage.size.width))
+                cachedOrRender(id) {
+                    let netImage = lockedImage(id: "network", image: renderNetworkImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
+                    return (netImage, true)
+                }
             case "cpu":
                 guard showCPU else { continue }
-                if let (cpuImg, isTemplate) = renderCPUImage(menuBarHeight: menuBarHeight) {
-                    if !isTemplate { allTemplate = false }
-                    let cpuImage = lockedImage(id: "cpu", image: cpuImg, menuBarHeight: menuBarHeight)
-                    segments.append(RenderSegment(id: id, image: cpuImage, width: cpuImage.size.width))
+                if settings.cpuDisplayMode == .coreGrid {
+                    hasCoreGrid = true
+                    ensureCoreGridConfigured(menuBarHeight: menuBarHeight)
+                    // 使用透明占位槽，实际绘制交由 CoreGridView (CALayer + 0.25s easeOut 动画)
+                    segments.append(RenderSegment(id: id, image: emptyPlaceholderImage(width: coreGridWidth, height: menuBarHeight), width: coreGridWidth))
+                } else {
+                    cachedOrRender(id) {
+                        guard let (cpuImg, isTemplate) = renderCPUImage(menuBarHeight: menuBarHeight) else { return nil }
+                        let cpuImage = lockedImage(id: "cpu", image: cpuImg, menuBarHeight: menuBarHeight)
+                        return (cpuImage, isTemplate)
+                    }
                 }
             case "power":
                 guard powerVisible else { continue }
-                let (powerImg, isTemplate) = renderPowerImage(menuBarHeight: menuBarHeight)
-                if !isTemplate { allTemplate = false }
-                let powerImage = lockedImage(id: "power", image: powerImg, menuBarHeight: menuBarHeight)
-                segments.append(RenderSegment(id: id, image: powerImage, width: powerImage.size.width))
+                cachedOrRender(id) {
+                    let (powerImg, isTemplate) = renderPowerImage(menuBarHeight: menuBarHeight)
+                    let powerImage = lockedImage(id: "power", image: powerImg, menuBarHeight: menuBarHeight)
+                    return (powerImage, isTemplate)
+                }
             case "clock":
                 guard clockVisible else { continue }
-                let img = lockedImage(id: "clock", image: renderClockImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
-                segments.append(RenderSegment(id: id, image: img, width: img.size.width))
+                cachedOrRender(id) {
+                    let img = lockedImage(id: "clock", image: renderClockImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
+                    return (img, true)
+                }
             case "wifi":
                 guard wifiVisible else { continue }
-                let img = lockedImage(id: "wifi", image: renderWiFiImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
-                segments.append(RenderSegment(id: id, image: img, width: img.size.width))
+                cachedOrRender(id) {
+                    let img = lockedImage(id: "wifi", image: renderWiFiImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
+                    return (img, true)
+                }
             case "volume":
                 guard volumeVisible else { continue }
-                let img = lockedImage(id: "volume", image: renderVolumeImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
-                segments.append(RenderSegment(id: id, image: img, width: img.size.width))
+                cachedOrRender(id) {
+                    let img = lockedImage(id: "volume", image: renderVolumeImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
+                    return (img, true)
+                }
             case "proxy":
                 guard proxyVisible else { continue }
-                let img = lockedImage(id: "proxy", image: renderProxyImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
-                segments.append(RenderSegment(id: id, image: img, width: img.size.width))
+                cachedOrRender(id) {
+                    let img = lockedImage(id: "proxy", image: renderProxyImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight)
+                    return (img, true)
+                }
             case "ime":
                 guard imeVisible else { continue }
-                let img = lockedImage(id: "ime", image: renderIMEImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight, align: .center)
-                segments.append(RenderSegment(id: id, image: img, width: img.size.width))
+                cachedOrRender(id) {
+                    let img = lockedImage(id: "ime", image: renderIMEImage(menuBarHeight: menuBarHeight), menuBarHeight: menuBarHeight, align: .center)
+                    return (img, true)
+                }
             case "audioVisualizer":
                 guard audioVisualizerVisible else { continue }
-                let (img, isTemplate) = renderAudioVisualizerImage(menuBarHeight: menuBarHeight)
-                if !isTemplate { allTemplate = false }
-                segments.append(RenderSegment(id: id, image: img, width: img.size.width))
+                hasSpectrum = true
+                ensureSpectrumConfigured(menuBarHeight: menuBarHeight)
+                // 使用透明占位槽，实际绘制交由 SpectrumView (GPU CALayer，绕开 60fps button.image 重绘风暴)
+                segments.append(RenderSegment(id: id, image: emptyPlaceholderImage(width: spectrumWidth, height: menuBarHeight), width: spectrumWidth))
             case "nowPlaying":
                 guard nowPlayingVisible else { continue }
-                let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
-                if !isTemplate { allTemplate = false }
-                let npLocked = lockNowPlayingImage(npImage, menuBarHeight: menuBarHeight)
-                segments.append(RenderSegment(id: id, image: npLocked, width: npLocked.size.width))
+                cachedOrRender(id) {
+                    let (npImage, isTemplate) = renderNowPlayingImage(menuBarHeight: menuBarHeight)
+                    let npLocked = lockNowPlayingImage(npImage, menuBarHeight: menuBarHeight)
+                    return (npLocked, isTemplate)
+                }
             default:
                 break
             }
         }
 
+        dirtyComponents.removeAll()
+        if !hasCoreGrid { coreGridView.removeFromSuperview(); lastCombinedCoreGridOffset = nil }
+        if !hasSpectrum { spectrumView.removeFromSuperview(); lastCombinedSpectrumOffset = nil }
         guard !segments.isEmpty else { return }
 
         // 计算每个段的 x 偏移
         var offsets: [CGFloat] = []
         var x: CGFloat = 0
+        var newCoreGridOffset: CGFloat?
+        var newSpectrumOffset: CGFloat?
         for (i, seg) in segments.enumerated() {
             offsets.append(x)
+            if seg.id == "cpu" && hasCoreGrid { newCoreGridOffset = x }
+            if seg.id == "audioVisualizer" && hasSpectrum { newSpectrumOffset = x }
             x += seg.width
             if i < segments.count - 1 {
                 x += sectionGap
             }
         }
-        let totalWidth = x
+        let totalWidth = ceil(x)
+        let offsetsChanged = newCoreGridOffset != lastCombinedCoreGridOffset
+            || newSpectrumOffset != lastCombinedSpectrumOffset
+            || abs(totalWidth - lastCombinedImageWidth) > 0.5
+        lastCombinedCoreGridOffset = newCoreGridOffset
+        lastCombinedSpectrumOffset = newSpectrumOffset
+        lastCombinedImageWidth = totalWidth
 
-        let combined = NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
-            for (i, seg) in segments.enumerated() {
-                seg.image.draw(at: NSPoint(x: offsets[i], y: 0), from: .zero, operation: .sourceOver, fraction: 1.0)
+        if anyReRendered || combinedNeedsComposite || offsetsChanged {
+            combinedNeedsComposite = false
+            let combined = ComponentRenderer.makeBitmapImage(
+                size: NSSize(width: totalWidth, height: menuBarHeight),
+                isTemplate: allTemplate
+            ) {
+                for (i, seg) in segments.enumerated() {
+                    if seg.id == "cpu" && hasCoreGrid { continue }
+                    if seg.id == "audioVisualizer" && hasSpectrum { continue }
+                    seg.image.draw(at: NSPoint(x: offsets[i], y: 0), from: .zero, operation: .sourceOver, fraction: 1.0)
+                }
             }
-            return true
+            applyImage(combined, to: mainStatusItem?.button)
+            repositionCombinedOverlays(menuBarHeight: menuBarHeight)
+            // NSStatusItem 窗口宽度可能在下一次 runloop 才完成调整，补一次对齐确保像素严丝合缝
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !Settings.shared.separateComponents else { return }
+                self.repositionCombinedOverlays(menuBarHeight: NSStatusBar.system.thickness)
+            }
         }
-        combined.isTemplate = allTemplate
-        mainStatusItem?.button?.image = combined
-        mainStatusItem?.button?.title = ""
     }
 
     // MARK: - Settings
@@ -1144,8 +1539,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func applySettings() {
         let settings = Settings.shared
 
-        // 设置变化可能改变字体/布局，历史宽度失效，清空重新累计
+        // 设置变化可能改变字体/布局，历史宽度与组件位图缓存失效，全部重绘
         lockedWidths.removeAll()
+        lastRenderedSymbols = nil
+        markAllDirty()
 
         // 重新检测硬件存在性
         powerHasBattery = PowerMonitor.hasBattery
@@ -1208,6 +1605,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             timer = Timer.scheduledTimer(withTimeInterval: sampleInterval, repeats: true) { [weak self] _ in
                 self?.update()
             }
+            timer?.tolerance = sampleInterval * 0.1
         }
 
         displayEveryN = max(1, Int(settings.updateInterval / sampleInterval))
@@ -1280,6 +1678,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                     guard let self = self else { return }
                     self.latestVolumeSample = sample
                     self.volumeHasDevice = (sample != nil)
+                    self.markDirty("volume")
                     self.renderStatusBar()
                 }
             }
@@ -1381,7 +1780,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 addSubmenu(to: menu, title: L("Wi-Fi"), symbol: "wifi") { self.buildWiFiSection($0, showHeader: false) }
             case "volume":
                 guard volumeVisible else { continue }
-                addSubmenu(to: menu, title: L("Volume"), symbol: "speaker.wave.2.fill") { self.buildVolumeSection($0, showHeader: false) }
+                let volSymbol = ComponentRenderer.volumeSymbolName(
+                    for: latestVolumeSample?.kind ?? .builtInSpeaker,
+                    muted: latestVolumeSample?.effectivelyMuted ?? false,
+                    isPresent: latestVolumeSample?.isPresent ?? volumeHasDevice
+                )
+                addSubmenu(to: menu, title: L("Volume"), symbol: volSymbol) { self.buildVolumeSection($0, showHeader: false) }
             case "proxy":
                 guard proxyVisible else { continue }
                 addSubmenu(to: menu, title: L("Proxy"), symbol: "shippingbox") { self.buildProxySection($0, showHeader: false) }
@@ -1534,90 +1938,165 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(open)
     }
 
+    private func wifiIssueDescription(_ issue: WiFiIssue) -> String {
+        switch issue {
+        case .noIP: return L("No IP Address (DHCP timeout)")
+        case .selfAssignedIP: return L("Self-Assigned IP (No DHCP)")
+        case .captivePortal: return L("Captive Portal Login Required")
+        case .noInternet: return L("No Internet Connection")
+        case .serviceInactive: return L("Wi-Fi Service Inactive")
+        case .connectFailed: return L("Connection Failed")
+        case .subsystemError: return L("Wi-Fi Subsystem Interrupted")
+        }
+    }
+
     private func buildWiFiSection(_ menu: NSMenu, showHeader: Bool) {
         if showHeader { menu.addItem(disabledItem("Wi-Fi", font: menuHeaderFont)); menu.addItem(.separator()) }
         let sample = latestWiFiSample ?? WiFiMonitor.snapshot()
         let poweredOn = sample?.isPoweredOn ?? false
 
         // 开关
-        let toggle = actionItem(poweredOn ? "Turn Wi-Fi Off" : "Turn Wi-Fi On", #selector(toggleWiFiPower))
+        let toggle = actionItem(poweredOn ? L("Turn Wi-Fi Off") : L("Turn Wi-Fi On"), #selector(toggleWiFiPower))
         menu.addItem(toggle)
         menu.addItem(.separator())
 
-        if poweredOn {
-            if let s = sample, s.isConnected {
+        if poweredOn, let s = sample {
+            switch s.state {
+            case .connecting:
+                if let ssid = s.ssid, !ssid.isEmpty {
+                    menu.addItem(disabledItem(String(format: L("Connecting to %@…"), ssid)))
+                } else {
+                    menu.addItem(disabledItem(L("Connecting…")))
+                }
+                if s.isConnected {
+                    menu.addItem(disabledItem(L("Obtaining IP address…")))
+                    menu.addItem(disabledItem("Signal:  \(s.signalPercent)%  (\(s.rssi) dBm)"))
+                    menu.addItem(.separator())
+                    menu.addItem(actionItem(L("Disconnect"), #selector(disconnectWiFi)))
+                }
+            case .warning(let issue):
+                menu.addItem(disabledItem("⚠ \(wifiIssueDescription(issue))"))
+                if let msg = s.errorMessage, !msg.isEmpty {
+                    menu.addItem(disabledItem(msg))
+                }
+                if s.isConnected {
+                    menu.addItem(.separator())
+                    menu.addItem(disabledItem("Network:  \(s.ssid ?? "—")"))
+                    if let ip = s.ipAddress { menu.addItem(disabledItem("IP:  \(ip)")) }
+                    menu.addItem(disabledItem("Signal:  \(s.signalPercent)%  (\(s.rssi) dBm)"))
+                    if let ch = s.channelInfo { menu.addItem(disabledItem("Channel:  \(ch)")) }
+                    if let sec = s.security { menu.addItem(disabledItem("Security:  \(sec)")) }
+                    menu.addItem(.separator())
+                    menu.addItem(actionItem(L("Disconnect"), #selector(disconnectWiFi)))
+                }
+            case .connected:
                 menu.addItem(disabledItem("Network:  \(s.ssid ?? "—")"))
+                if let ip = s.ipAddress { menu.addItem(disabledItem("IP:  \(ip)")) }
                 menu.addItem(disabledItem("Signal:  \(s.signalPercent)%  (\(s.rssi) dBm)"))
                 if let ch = s.channelInfo { menu.addItem(disabledItem("Channel:  \(ch)")) }
                 if let sec = s.security { menu.addItem(disabledItem("Security:  \(sec)")) }
                 if s.txRate > 0 { menu.addItem(disabledItem(String(format: "Tx Rate:  %.0f Mbps", s.txRate))) }
                 menu.addItem(.separator())
-                menu.addItem(actionItem("Disconnect", #selector(disconnectWiFi)))
-            } else {
-                menu.addItem(disabledItem("Not connected"))
+                menu.addItem(actionItem(L("Disconnect"), #selector(disconnectWiFi)))
+            case .disconnected, .off:
+                menu.addItem(disabledItem(L("Not connected")))
             }
             menu.addItem(.separator())
             // 附近网络扫描
             if WiFiMonitor.locationAuthorized {
                 let networks = WiFiMonitor.scan()
                 if networks.isEmpty {
-                    menu.addItem(disabledItem("No networks found"))
+                    menu.addItem(disabledItem(L("No networks found")))
                 } else {
-                    let sub = disabledItem("Nearby Networks")
+                    let sub = disabledItem(L("Nearby Networks"))
                     menu.addItem(sub)
                     for net in networks.prefix(12) {
-                        let mark = (sample?.ssid == net.ssid) ? "✓ " : "  "
+                        let mark = (s.ssid == net.ssid) ? "✓ " : "  "
                         let lock = net.isSecure ? " 🔒" : ""
                         let item = actionItem("\(mark)\(net.ssid)  [\(net.signalBars)/4]\(lock)", #selector(connectWiFi(_:)), represented: net)
                         menu.addItem(item)
                     }
                 }
             } else {
-                menu.addItem(disabledItem("Enable Location access to scan"))
+                menu.addItem(disabledItem(L("Enable Location access to scan")))
             }
         }
         menu.addItem(.separator())
-        menu.addItem(actionItem("Open Network Settings…", #selector(openNetworkSettings)))
+        menu.addItem(actionItem(L("Open Network Settings…"), #selector(openNetworkSettings)))
     }
 
     private func buildVolumeSection(_ menu: NSMenu, showHeader: Bool) {
-        if showHeader { menu.addItem(disabledItem("Volume", font: menuHeaderFont)); menu.addItem(.separator()) }
+        if showHeader { menu.addItem(disabledItem(L("Volume"), font: menuHeaderFont)); menu.addItem(.separator()) }
         let sample = latestVolumeSample ?? VolumeMonitor.snapshot()
-        guard let s = sample else { menu.addItem(disabledItem("No output device")); return }
+        guard let s = sample else { menu.addItem(disabledItem(L("No output device"))); return }
 
-        menu.addItem(disabledItem("Device:  \(s.deviceName)"))
-        menu.addItem(disabledItem("Level:  \(s.volumePercent)%\(s.isMuted ? "  (muted)" : "")"))
-        menu.addItem(.separator())
-
-        // 音量快捷档位
-        let levelSub = NSMenuItem(title: "Set Volume", action: nil, keyEquivalent: "")
-        let levelMenu = NSMenu()
-        for pct in [0, 25, 50, 75, 100] {
-            let item = actionItem("\(pct)%", #selector(setVolumeLevel(_:)), represented: pct,
-                                  state: abs(s.volume * 100 - Double(pct)) < 12.5 ? .on : .off)
-            levelMenu.addItem(item)
+        let devInfo = disabledItem("\(s.deviceName)")
+        devInfo.image = ComponentRenderer.volumeMenuIcon(
+            for: s.kind,
+            level: s.volume,
+            muted: s.effectivelyMuted,
+            hasVolumeControl: s.hasVolumeControl,
+            isPresent: s.isPresent,
+            pointSize: 13
+        )
+        menu.addItem(devInfo)
+        menu.addItem(disabledItem("\(L("Type:"))  \(s.kind.displayName)"))
+        if s.hasVolumeControl {
+            menu.addItem(disabledItem("\(L("Level:"))  \(s.volumePercent)%\(s.isMuted ? "  (\(L("muted")))" : "")"))
+        } else {
+            menu.addItem(disabledItem("\(L("Level:"))  \(L("Fixed (device controlled)"))"))
         }
-        levelSub.submenu = levelMenu
-        menu.addItem(levelSub)
-
-        menu.addItem(actionItem(s.isMuted ? "Unmute" : "Mute", #selector(toggleMute)))
         menu.addItem(.separator())
 
-        // 输出设备切换
+        // 音量快捷档位与静音开关
+        let hasAnyControl = s.hasVolumeControl || VolumeMonitor.hasMuteControl(s.deviceID)
+        if s.hasVolumeControl {
+            let levelSub = NSMenuItem(title: L("Set Volume"), action: nil, keyEquivalent: "")
+            let levelMenu = NSMenu()
+            for pct in [0, 25, 50, 75, 100] {
+                let item = actionItem("\(pct)%", #selector(setVolumeLevel(_:)), represented: pct,
+                                      state: abs(s.volume * 100 - Double(pct)) < 12.5 ? .on : .off)
+                item.isEnabled = s.isVolumeSettable
+                levelMenu.addItem(item)
+            }
+            levelSub.submenu = levelMenu
+            levelSub.isEnabled = s.isVolumeSettable
+            menu.addItem(levelSub)
+        }
+
+        if VolumeMonitor.hasMuteControl(s.deviceID) {
+            let muteItem = actionItem(s.isMuted ? L("Unmute") : L("Mute"), #selector(toggleMute))
+            muteItem.isEnabled = VolumeMonitor.isMuteSettable(s.deviceID)
+            menu.addItem(muteItem)
+        }
+        if hasAnyControl {
+            menu.addItem(.separator())
+        }
+
+        // 输出设备切换（附带设备类型图标，对齐 macOS 声音菜单）
         let devices = VolumeMonitor.listOutputDevices()
         if devices.count > 1 {
-            let devSub = NSMenuItem(title: "Output Device", action: nil, keyEquivalent: "")
+            let devSub = NSMenuItem(title: L("Output Device"), action: nil, keyEquivalent: "")
             let devMenu = NSMenu()
             for dev in devices {
+                let isCurrent = dev.id == s.deviceID
                 let item = actionItem(dev.name, #selector(selectOutputDevice(_:)), represented: NSNumber(value: dev.id),
-                                      state: dev.id == s.deviceID ? .on : .off)
+                                      state: isCurrent ? .on : .off)
+                item.image = ComponentRenderer.volumeMenuIcon(
+                    for: dev.kind,
+                    level: isCurrent ? s.volume : 0.7,
+                    muted: isCurrent ? s.effectivelyMuted : false,
+                    hasVolumeControl: isCurrent ? s.hasVolumeControl : true,
+                    isPresent: true,
+                    pointSize: 13
+                )
                 devMenu.addItem(item)
             }
             devSub.submenu = devMenu
             menu.addItem(devSub)
             menu.addItem(.separator())
         }
-        menu.addItem(actionItem("Open Sound Settings…", #selector(openSoundSettings)))
+        menu.addItem(actionItem(L("Open Sound Settings…"), #selector(openSoundSettings)))
     }
 
     private func buildProxySection(_ menu: NSMenu, showHeader: Bool) {
@@ -1789,57 +2268,66 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func toggleWiFiPower() {
         let on = latestWiFiSample?.isPoweredOn ?? false
         WiFiMonitor.setPower(!on)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.latestWiFiSample = WiFiMonitor.snapshot()
-            self?.renderStatusBar()
-        }
+        refreshWiFiSoon(delay: 0.3)
     }
 
     @objc private func disconnectWiFi() {
         WiFiMonitor.disconnect()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.latestWiFiSample = WiFiMonitor.snapshot()
-            self?.renderStatusBar()
-        }
+        refreshWiFiSoon(delay: 0.3)
     }
 
     @objc private func connectWiFi(_ sender: NSMenuItem) {
         guard let net = sender.representedObject as? WiFiNetwork else { return }
-        // 先尝试无密码连接；若失败或是加密网络则弹出密码框
         if net.isSecure {
             promptPasswordAndConnect(net)
         } else {
-            let result = WiFiMonitor.connect(to: net.network, password: nil)
-            if !result.ok { promptPasswordAndConnect(net) }
-            refreshWiFiSoon()
+            performWiFiConnect(net, password: nil, promptOnFailure: true)
         }
     }
 
     private func promptPasswordAndConnect(_ net: WiFiNetwork) {
         let alert = NSAlert()
-        alert.messageText = "Connect to \(net.ssid)"
-        alert.informativeText = "Enter the Wi-Fi password."
-        alert.addButton(withTitle: "Join")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = String(format: L("Connect to %@"), net.ssid)
+        alert.informativeText = L("Enter the Wi-Fi password.")
+        alert.addButton(withTitle: L("Join"))
+        alert.addButton(withTitle: L("Cancel"))
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         alert.accessoryView = field
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
-            let result = WiFiMonitor.connect(to: net.network, password: field.stringValue)
-            if !result.ok {
-                let err = NSAlert()
-                err.messageText = "Could not connect"
-                err.informativeText = result.error ?? "Unknown error"
-                err.runModal()
-            }
-            refreshWiFiSoon()
+            performWiFiConnect(net, password: field.stringValue, promptOnFailure: false)
         }
     }
 
-    private func refreshWiFiSoon() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.latestWiFiSample = WiFiMonitor.snapshot()
-            self?.renderStatusBar()
+    private func performWiFiConnect(_ net: WiFiNetwork, password: String?, promptOnFailure: Bool) {
+        WiFiMonitor.beginConnecting(ssid: net.ssid)
+        refreshWiFiState()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = WiFiMonitor.connect(to: net.network, password: password)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !self.isShutDown else { return }
+                WiFiMonitor.endConnecting(error: result.ok ? nil : (result.error ?? L("Unknown error")))
+                self.refreshWiFiState()
+                if !result.ok {
+                    if promptOnFailure {
+                        self.promptPasswordAndConnect(net)
+                    } else {
+                        let err = NSAlert()
+                        err.messageText = L("Could not connect")
+                        err.informativeText = result.error ?? L("Unknown error")
+                        err.runModal()
+                    }
+                } else {
+                    self.refreshWiFiSoon(delay: 0.5)
+                }
+            }
+        }
+    }
+
+    private func refreshWiFiSoon(delay: TimeInterval = 0.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.refreshWiFiState()
         }
     }
 
@@ -1849,6 +2337,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         if VolumeMonitor.readMute(dev), pct > 0 { VolumeMonitor.setMute(false, device: dev) }
         VolumeMonitor.setVolume(Double(pct) / 100.0, device: dev)
         latestVolumeSample = VolumeMonitor.snapshot()
+        markDirty("volume")
         renderStatusBar()
     }
 
@@ -1857,6 +2346,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let muted = VolumeMonitor.readMute(dev)
         VolumeMonitor.setMute(!muted, device: dev)
         latestVolumeSample = VolumeMonitor.snapshot()
+        markDirty("volume")
         renderStatusBar()
     }
 
@@ -1867,6 +2357,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             guard let self = self else { return }
             self.latestVolumeSample = sample
             self.volumeHasDevice = (sample != nil)
+            self.markDirty("volume")
             self.renderStatusBar()
         }
     }
@@ -1892,6 +2383,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             IMEMonitor.select(src)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 self?.latestIMESample = IMEMonitor.snapshot()
+                self?.markDirty("ime")
                 self?.renderStatusBar()
             }
         }
@@ -1917,6 +2409,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         // 提权命令异步返回，稍后刷新缓存与显示
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.lowPowerModeOn = PowerMonitor.isLowPowerMode()
+            self?.markDirty("power")
             self?.renderStatusBar()
         }
     }
@@ -1951,23 +2444,31 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         startVisualizerTimer()
     }
 
-    private func startVisualizerTimer() {
-        visualizerTimer?.invalidate()
+    private func startVisualizerTimer(lowPower: Bool = false) {
         let settings = Settings.shared
         let fps = Double(settings.audioVisualizerFPS)
-        let interval = max(0.016, 1.0 / max(10.0, fps))
+        let targetInterval = lowPower ? 0.1 : max(0.016, 1.0 / max(10.0, fps))
+        if visualizerTimer != nil && audioVisualizerInLowPower == lowPower && abs(visualizerInterval - targetInterval) < 1e-4 {
+            return
+        }
+        visualizerTimer?.invalidate()
+        audioVisualizerInLowPower = lowPower
+        visualizerInterval = targetInterval
 
-        visualizerTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let t = Timer.scheduledTimer(withTimeInterval: targetInterval, repeats: true) { [weak self] _ in
             self?.tickAudioVisualizer()
         }
-        if let t = visualizerTimer {
-            RunLoop.main.add(t, forMode: .common)
-        }
+        t.tolerance = lowPower ? 0.02 : targetInterval * 0.1
+        visualizerTimer = t
+        RunLoop.main.add(t, forMode: .common)
     }
 
     private func stopVisualizerTimer() {
         visualizerTimer?.invalidate()
         visualizerTimer = nil
+        visualizerInterval = 0
+        audioVisualizerInLowPower = false
+        audioSilentSince = 0
     }
 
     private func tickAudioVisualizer() {
@@ -1980,14 +2481,33 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             sensitivity: settings.audioVisualizerSensitivity,
             autoGain: settings.audioVisualizerAutoGain
         )
+
+        let changed = values.count != lastVisualizerValues.count
+            || zip(values, lastVisualizerValues).contains { abs($0 - $1) >= 0.002 }
+
+        if audioFFTAnalyzer.isSilent {
+            let now = CFAbsoluteTimeGetCurrent()
+            if audioSilentSince == 0 {
+                audioSilentSince = now
+            } else if !changed && now - audioSilentSince >= 1.0 && !audioVisualizerInLowPower {
+                // 连续静音超过 1s 且频段已归零：降频至 10Hz 探测，检测到声音立即恢复全速 FPS
+                startVisualizerTimer(lowPower: true)
+            }
+        } else {
+            audioSilentSince = 0
+            if audioVisualizerInLowPower {
+                startVisualizerTimer(lowPower: false)
+            }
+        }
+
+        guard changed else { return }
         lastVisualizerValues = values
 
-        if settings.separateComponents {
-            let menuBarHeight = NSStatusBar.system.thickness
-            let (img, isTemplate) = renderAudioVisualizerImage(menuBarHeight: menuBarHeight)
-            img.isTemplate = isTemplate
-            audioVisualizerStatusItem?.button?.image = img
+        // 直接更新 GPU CALayer 驱动的 SpectrumView，彻底避免 60fps 赋值 button.image
+        if spectrumView.superview != nil {
+            spectrumView.update(values: values, animated: false)
         } else {
+            markDirty("audioVisualizer")
             renderStatusBar()
         }
     }

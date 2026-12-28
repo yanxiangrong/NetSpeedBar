@@ -41,7 +41,7 @@ final class VolumeSettingsView: SettingsFormView {
             target: self,
             action: #selector(styleChanged)
         )
-        showIconCheckbox = makeCheckbox(L("Show speaker icon"), target: self, action: #selector(iconChanged))
+        showIconCheckbox = makeCheckbox(L("Show volume icon"), target: self, action: #selector(iconChanged))
         iconScalePopup = makePopup(target: self, action: #selector(iconScaleChanged))
         for opt in Settings.iconScaleOptions { iconScalePopup.addItem(withTitle: opt.label) }
         let note = makeNote(L("Volume updates instantly via system listeners."))
@@ -118,10 +118,6 @@ final class VolumeSettingsView: SettingsFormView {
     }
 
     override func updatePreview() {
-        guard Settings.shared.showVolume else {
-            setPreviewMessage(L("Not available"))
-            return
-        }
         let ctx = ComponentRenderer.VolumeContext(sample: PreviewSamples.volume)
         setPreviewImage(ComponentRenderer.renderVolume(ctx: ctx, menuBarHeight: PreviewLayout.menuBarHeight))
     }

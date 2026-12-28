@@ -7,6 +7,95 @@ import AppKit
 /// 渲染"预览"——只需喂入样例数据，而非直接复用 StatusBarController 的私有状态。
 enum ComponentRenderer {
 
+    // MARK: - Eager Bitmap Rasterization
+
+    /// 缓存的屏幕缩放倍率与色彩空间（避免每次绘制查询 NSScreen）
+    private static var cachedScale: CGFloat = 0
+    private static var cachedColorSpace: CGColorSpace?
+
+    static func invalidateScreenCache() {
+        cachedScale = 0
+        cachedColorSpace = nil
+    }
+
+    /// 当前屏幕最大缩放倍率（保底 2.0，保证 Retina 锐利显示）
+    static var currentBackingScale: CGFloat {
+        if cachedScale > 0 { return cachedScale }
+        let maxScale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0
+        cachedScale = max(1.0, maxScale)
+        return cachedScale
+    }
+
+    /// 当前主显示器色彩空间，与 QuartzCore Backing Store 匹配以避免每次合成触发 vImageConvert_AnyToAny
+    private static var currentColorSpace: CGColorSpace {
+        if let cs = cachedColorSpace { return cs }
+        let cs = NSScreen.main?.colorSpace?.cgColorSpace
+            ?? CGColorSpace(name: CGColorSpace.sRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
+        cachedColorSpace = cs
+        return cs
+    }
+
+    /// 立即将绘图闭包光栅化为 RGBA premultiplied 位图 NSImage：
+    /// 1. 避免惰性 NSImage 在 CA::Layer::display 与 NSStatusItem _updateReplicant 中被重复光栅化两遍；
+    /// 2. 匹配主屏色彩空间，避免 QuartzCore 合成时做不必要的色彩空间转换。
+    static func makeBitmapImage(size: NSSize, isTemplate: Bool = false, draw: () -> Void) -> NSImage {
+        let logicalW = ceil(size.width)
+        let logicalH = ceil(size.height)
+        guard logicalW > 0, logicalH > 0 else {
+            let empty = NSImage(size: size)
+            empty.isTemplate = isTemplate
+            return empty
+        }
+        let scale = currentBackingScale
+        let pxW = max(1, Int((logicalW * scale).rounded()))
+        let pxH = max(1, Int((logicalH * scale).rounded()))
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let logicalSize = NSSize(width: logicalW, height: logicalH)
+
+        guard let cgCtx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: currentColorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            let empty = NSImage(size: logicalSize)
+            empty.isTemplate = isTemplate
+            return empty
+        }
+
+        cgCtx.scaleBy(x: scale, y: scale)
+        let prevContext = NSGraphicsContext.current
+        let nsCtx = NSGraphicsContext(cgContext: cgCtx, flipped: false)
+        NSGraphicsContext.current = nsCtx
+        cgCtx.saveGState()
+        defer {
+            cgCtx.restoreGState()
+            NSGraphicsContext.current = prevContext
+        }
+
+        if let appearance = NSApp?.effectiveAppearance {
+            appearance.performAsCurrentDrawingAppearance {
+                draw()
+            }
+        } else {
+            draw()
+        }
+        nsCtx.flushGraphics()
+
+        guard let cgImage = cgCtx.makeImage() else {
+            let empty = NSImage(size: logicalSize)
+            empty.isTemplate = isTemplate
+            return empty
+        }
+        let image = NSImage(cgImage: cgImage, size: logicalSize)
+        image.isTemplate = isTemplate
+        return image
+    }
+
     // MARK: - Contexts
 
     /// 网速组件的动态数据
@@ -37,6 +126,8 @@ enum ComponentRenderer {
     /// Wi-Fi 组件的动态数据
     struct WiFiContext {
         var sample: WiFiSample?
+        /// 连接中动画相位（0...3）
+        var connectingPhase: Int = 0
     }
 
     /// 音量组件的动态数据
@@ -59,6 +150,8 @@ enum ComponentRenderer {
     /// 正在播放组件的动态数据
     struct NowPlayingContext {
         var sample: NowPlayingSample?
+        /// 静态预览时固定滚动偏移为 0，避免截取到任意滚动中段
+        var freezeScroll: Bool = false
     }
 
     // MARK: - Shared Text Layout
@@ -134,7 +227,7 @@ enum ComponentRenderer {
         let textHeight = ("X" as NSString).size(withAttributes: attrs).height
         let yOffset = (menuBarHeight - textHeight) / 2
 
-        return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+        return makeBitmapImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), isTemplate: true) {
             var x: CGFloat = 0
             for seg in segments {
                 if !seg.text.isEmpty {
@@ -142,7 +235,6 @@ enum ComponentRenderer {
                 }
                 x += seg.width
             }
-            return true
         }
     }
 
@@ -186,10 +278,9 @@ enum ComponentRenderer {
         let totalTextHeight = lineHeight * 2
         let topPadding = (menuBarHeight - totalTextHeight) / 2
 
-        return NSImage(size: NSSize(width: ceil(netWidth), height: menuBarHeight), flipped: false) { _ in
+        return makeBitmapImage(size: NSSize(width: ceil(netWidth), height: menuBarHeight), isTemplate: true) {
             drawSpeedLine(upLine, at: topPadding + lineHeight, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
             drawSpeedLine(downLine, at: topPadding, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
-            return true
         }
     }
 
@@ -249,13 +340,12 @@ enum ComponentRenderer {
             let cpuWidth = max(s1.width, valueW)
             let totalTextHeight = cpuLineHeight * 2
             let topPadding = (menuBarHeight - totalTextHeight) / 2
-            return NSImage(size: NSSize(width: ceil(cpuWidth), height: menuBarHeight), flipped: false) { _ in
+            return makeBitmapImage(size: NSSize(width: ceil(cpuWidth), height: menuBarHeight), isTemplate: true) {
                 let c1Point = NSPoint(x: cpuWidth - s1.width, y: topPadding + cpuLineHeight)
                 (cpuLine1 as NSString).draw(at: c1Point, withAttributes: cpuAttrs)
                 let valX = cpuWidth - valueW
                 (numText as NSString).draw(at: NSPoint(x: valX, y: topPadding), withAttributes: cpuAttrs)
                 (unitText as NSString).draw(at: NSPoint(x: valX + numW, y: topPadding + unitYAdj), withAttributes: unitAttrs)
-                return true
             }
         } else {
             let text = "CPU"
@@ -264,11 +354,10 @@ enum ComponentRenderer {
             let totalWidth = tw + gap + valueW
             let textHeight = ("X" as NSString).size(withAttributes: cpuAttrs).height
             let yOffset = (menuBarHeight - textHeight) / 2
-            return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+            return makeBitmapImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), isTemplate: true) {
                 (text as NSString).draw(at: NSPoint(x: 0, y: yOffset), withAttributes: cpuAttrs)
                 (numText as NSString).draw(at: NSPoint(x: tw + gap, y: yOffset), withAttributes: cpuAttrs)
                 (unitText as NSString).draw(at: NSPoint(x: tw + gap + numW, y: yOffset + unitYAdj), withAttributes: unitAttrs)
-                return true
             }
         }
     }
@@ -332,7 +421,7 @@ enum ComponentRenderer {
         let width = ceil(gridWidth)
         let usages = ctx.perCoreUsage
 
-        let img = NSImage(size: NSSize(width: width, height: menuBarHeight), flipped: false) { _ in
+        return makeBitmapImage(size: NSSize(width: width, height: menuBarHeight), isTemplate: !isGradient) {
             for (i, block) in blocks.enumerated() {
                 let usage = min(max(usages[i], 0), 100) / 100.0
                 let rect = block.rect
@@ -356,10 +445,7 @@ enum ComponentRenderer {
                                               width: rect.width - 2, height: fillH)).fill()
                 }
             }
-            return true
         }
-        img.isTemplate = !isGradient
-        return img
     }
 
     // MARK: - Power
@@ -686,7 +772,7 @@ enum ComponentRenderer {
             let width = max(line1W, line2W)
             let totalTextHeight = powerLineHeight * 2
             let topPadding = (menuBarHeight - totalTextHeight) / 2
-            let image = NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+            let image = makeBitmapImage(size: NSSize(width: ceil(width), height: menuBarHeight), isTemplate: isTemplate) {
                 // 第一行左对齐绘制（数字用固定列宽，右对齐进列以保持单位 W 位置稳定）
                 drawSpeedLine(line1, at: topPadding + powerLineHeight, symColW: m.symW, numColW: numColW, unitColW: m.unitW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
                 // 第二行左对齐：电池图标或百分比
@@ -697,7 +783,6 @@ enum ComponentRenderer {
                     (pctNum as NSString).draw(at: NSPoint(x: 0, y: topPadding), withAttributes: attrs)
                     (pctUnit as NSString).draw(at: NSPoint(x: pctNumW, y: topPadding + unitYAdj), withAttributes: unitAttrs)
                 }
-                return true
             }
             return (image, isTemplate)
         } else {
@@ -705,7 +790,7 @@ enum ComponentRenderer {
             let totalWidth = line1W + sectionGap + line2W
             let textHeight = ("X" as NSString).size(withAttributes: attrs).height
             let yOffset = (menuBarHeight - textHeight) / 2
-            let image = NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+            let image = makeBitmapImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), isTemplate: isTemplate) {
                 drawSpeedLine(line1, at: yOffset, symColW: m.symW, numColW: numColW, unitColW: m.unitW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
                 let x = line1W + sectionGap
                 if showBattery {
@@ -715,7 +800,6 @@ enum ComponentRenderer {
                     (pctNum as NSString).draw(at: NSPoint(x: x, y: yOffset), withAttributes: attrs)
                     (pctUnit as NSString).draw(at: NSPoint(x: x + pctNumW, y: yOffset + unitYAdj), withAttributes: unitAttrs)
                 }
-                return true
             }
             return (image, isTemplate)
         }
@@ -739,18 +823,16 @@ enum ComponentRenderer {
             let width = widths.max() ?? 0
             let totalTextHeight = lineHeight * 2
             let topPadding = (menuBarHeight - totalTextHeight) / 2
-            return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+            return makeBitmapImage(size: NSSize(width: ceil(width), height: menuBarHeight), isTemplate: true) {
                 // 居中对齐两行
                 (lines[0] as NSString).draw(at: NSPoint(x: (width - widths[0]) / 2, y: topPadding + lineHeight), withAttributes: attrs)
                 (lines[1] as NSString).draw(at: NSPoint(x: (width - widths[1]) / 2, y: topPadding), withAttributes: attrs)
-                return true
             }
         } else {
             let size = (text as NSString).size(withAttributes: attrs)
             let yOffset = (menuBarHeight - size.height) / 2
-            return NSImage(size: NSSize(width: ceil(size.width), height: menuBarHeight), flipped: false) { _ in
+            return makeBitmapImage(size: NSSize(width: ceil(size.width), height: menuBarHeight), isTemplate: true) {
                 (text as NSString).draw(at: NSPoint(x: 0, y: yOffset), withAttributes: attrs)
-                return true
             }
         }
     }
@@ -758,22 +840,43 @@ enum ComponentRenderer {
     // MARK: - Wi-Fi
 
     /// 绘制 Wi-Fi 扇形信号图标（0...4 格），template 风格。
-    /// - 关机（!poweredOn）：全灰显 + 斜杠
-    /// - 已开机未连接（poweredOn && !connected）：全灰显、无点亮格（避免误显为一格信号）
-    /// - 已连接：按 bars（0...4）点亮对应格数
-    private static func drawWiFiGlyph(at origin: CGPoint, size: CGFloat, bars: Int, poweredOn: Bool, connected: Bool, color: NSColor) {
-        switch Settings.shared.wifiIconStyle {
+    /// - `.off`：全灰显 + 斜杠
+    /// - `.disconnected`：全灰显、无点亮格（避免误显为一格信号）
+    /// - `.connecting`：按动画相位脉冲点亮 1→4 格
+    /// - `.warning`：绘制当前信号格（已关联时）或灰显（未关联时）+ 右侧感叹号角标
+    /// - `.connected`：按 bars（0...4）点亮对应格数
+    private static func drawWiFiGlyph(at origin: CGPoint, size: CGFloat, bars: Int, state: WiFiConnectionState, connected: Bool, connectingPhase: Int, color: NSColor) {
+        let poweredOn = (state != .off)
+        let effectiveBars: Int
+        let activeForBars: Bool
+        switch state {
+        case .off, .disconnected:
+            effectiveBars = 0
+            activeForBars = false
+        case .connecting:
+            effectiveBars = (abs(connectingPhase) % 4) + 1
+            activeForBars = true
+        case .connected:
+            effectiveBars = bars
+            activeForBars = connected
+        case .warning:
+            effectiveBars = connected ? bars : 0
+            activeForBars = connected
+        }
+
+        let style = Settings.shared.wifiIconStyle
+        switch style {
         case .filledFan:
-            drawWiFiFilledFan(at: origin, size: size, bars: bars, poweredOn: poweredOn, connected: connected, color: color)
+            drawWiFiFilledFan(at: origin, size: size, bars: effectiveBars, poweredOn: poweredOn, connected: activeForBars, color: color)
         case .cornerDot:
-            drawWiFiCornerDot(at: origin, size: size, bars: bars, poweredOn: poweredOn, connected: connected, color: color)
+            drawWiFiCornerDot(at: origin, size: size, bars: effectiveBars, poweredOn: poweredOn, connected: activeForBars, color: color)
         case .arcs:
             let arcCount = 3
             let center = NSPoint(x: origin.x + size / 2, y: origin.y + size * 0.16)
             let dotRadius = max(1.0, size * 0.09)
 
-            // 中心点：仅已连接且 bars >= 1 时点亮，未连接或关机时与外圈同灰显
-            let dotLit = poweredOn && connected && bars >= 1
+            // 中心点：仅已连接（或连接中动画）且 effectiveBars >= 1 时点亮，未连接或关机时与外圈同灰显
+            let dotLit = poweredOn && activeForBars && effectiveBars >= 1
             (dotLit ? color : color.withAlphaComponent(0.28)).setFill()
             NSBezierPath(ovalIn: NSRect(x: center.x - dotRadius, y: center.y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)).fill()
 
@@ -784,14 +887,19 @@ enum ComponentRenderer {
                 path.appendArc(withCenter: center, radius: radius, startAngle: 45, endAngle: 135)
                 path.lineWidth = max(1.0, size * 0.08)
                 // 点亮阈值：i=0→bars>=2, i=1→bars>=3, i=2→bars>=4
-                let lit = poweredOn && connected && bars >= (i + 2)
+                let lit = poweredOn && activeForBars && effectiveBars >= (i + 2)
                 (lit ? color : color.withAlphaComponent(0.28)).setStroke()
                 path.stroke()
             }
         }
 
-        if !poweredOn {
+        switch state {
+        case .off:
             drawWiFiSlash(at: origin, size: size, color: color)
+        case .warning:
+            drawWiFiWarningBadge(at: origin, size: size, style: style, color: color)
+        case .disconnected, .connecting, .connected:
+            break
         }
     }
 
@@ -804,6 +912,41 @@ enum ComponentRenderer {
         slash.lineCapStyle = .round
         color.withAlphaComponent(0.8).setStroke()
         slash.stroke()
+    }
+
+    /// Wi-Fi 异常状态时的「！」角标（避开弧线与扇形区域，保持 template 清晰可读）
+    private static func drawWiFiWarningBadge(at origin: CGPoint, size: CGFloat, style: WiFiIconStyle, color: NSColor) {
+        let x: CGFloat
+        let dotY: CGFloat
+        let stemBottomY: CGFloat
+        let stemTopY: CGFloat
+
+        switch style {
+        case .cornerDot:
+            // 左下角 90° 弧形外侧的右上角空白区
+            x = origin.x + size * 0.86
+            dotY = origin.y + size * 0.62
+            stemBottomY = origin.y + size * 0.77
+            stemTopY = origin.y + size * 0.94
+        case .arcs, .filledFan:
+            // 居中扇形右下角空白区
+            x = origin.x + size * 0.84
+            dotY = origin.y + size * 0.14
+            stemBottomY = origin.y + size * 0.30
+            stemTopY = origin.y + size * 0.56
+        }
+
+        let dotR = max(0.75, size * 0.065)
+        color.setFill()
+        NSBezierPath(ovalIn: NSRect(x: x - dotR, y: dotY - dotR, width: dotR * 2, height: dotR * 2)).fill()
+
+        let stem = NSBezierPath()
+        stem.move(to: NSPoint(x: x, y: stemBottomY))
+        stem.line(to: NSPoint(x: x, y: stemTopY))
+        stem.lineWidth = max(1.2, size * 0.10)
+        stem.lineCapStyle = .round
+        color.setStroke()
+        stem.stroke()
     }
 
     /// 实心扇形 Wi-Fi 图标（系统/WP 风格）：整块填充的扇形，按信号强弱决定填充部分
@@ -877,8 +1020,8 @@ enum ComponentRenderer {
         unitAttrs[.font] = settings.resolvedWiFiUnitFont
         let unitYAdj = unitBaselineOffset(attrs: attrs, unitAttrs: unitAttrs)
         let sample = ctx.sample
-        let poweredOn = sample?.isPoweredOn ?? false
         let connected = sample?.isConnected ?? false
+        let state = sample?.state ?? .off
         let bars = sample?.signalBars ?? 0
 
         // 文本值：分成数字与单位两部分（单位可用独立字体/字号）
@@ -886,16 +1029,23 @@ enum ComponentRenderer {
         var unitText: String = ""
         if settings.wifiSignalStyle == .hidden {
             numText = ""
-        } else if !poweredOn {
-            numText = "off"
-        } else if !connected {
-            numText = "--"
         } else {
-            switch settings.wifiSignalStyle {
-            case .bars: numText = "\(bars)/4"
-            case .percent: numText = formatNumber(Double(sample?.signalPercent ?? 0), decimals: settings.wifiDecimals, intDigits: settings.wifiIntDigits); unitText = "%"
-            case .dBm: numText = formatNumber(Double(sample?.rssi ?? 0), decimals: settings.wifiDecimals, intDigits: settings.wifiIntDigits); unitText = "dBm"
-            case .hidden: numText = ""
+            switch state {
+            case .off:
+                numText = "off"
+            case .disconnected:
+                numText = "--"
+            case .connecting:
+                numText = "..."
+            case .warning:
+                numText = "err"
+            case .connected:
+                switch settings.wifiSignalStyle {
+                case .bars: numText = "\(bars)/4"
+                case .percent: numText = formatNumber(Double(sample?.signalPercent ?? 0), decimals: settings.wifiDecimals, intDigits: settings.wifiIntDigits); unitText = "%"
+                case .dBm: numText = formatNumber(Double(sample?.rssi ?? 0), decimals: settings.wifiDecimals, intDigits: settings.wifiIntDigits); unitText = "dBm"
+                case .hidden: numText = ""
+                }
             }
         }
 
@@ -922,10 +1072,9 @@ enum ComponentRenderer {
             let width = max(iconSize, valWidth)
             let contentH = iconSize + valHeight
             let topPadding = (menuBarHeight - contentH) / 2
-            return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
-                drawWiFiGlyph(at: NSPoint(x: (width - iconSize) / 2, y: topPadding + valHeight), size: iconSize, bars: bars, poweredOn: poweredOn, connected: connected, color: color)
+            return makeBitmapImage(size: NSSize(width: ceil(width), height: menuBarHeight), isTemplate: true) {
+                drawWiFiGlyph(at: NSPoint(x: (width - iconSize) / 2, y: topPadding + valHeight), size: iconSize, bars: bars, state: state, connected: connected, connectingPhase: ctx.connectingPhase, color: color)
                 drawValue(atX: (width - valWidth) / 2, y: topPadding)
-                return true
             }
         } else {
             // 横向：图标 + 数值
@@ -941,61 +1090,178 @@ enum ComponentRenderer {
             let iconY: CGFloat = settings.wifiIconAlign == .bottom
                 ? baseline
                 : (menuBarHeight - iconSize) / 2
-            return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+            return makeBitmapImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), isTemplate: true) {
                 if showIcon {
-                    drawWiFiGlyph(at: NSPoint(x: 0, y: iconY), size: iconSize, bars: bars, poweredOn: poweredOn, connected: connected, color: color)
+                    drawWiFiGlyph(at: NSPoint(x: 0, y: iconY), size: iconSize, bars: bars, state: state, connected: connected, connectingPhase: ctx.connectingPhase, color: color)
                 }
                 drawValue(atX: iconW + gap, y: yOffset)
-                return true
             }
         }
     }
 
     // MARK: - Volume
 
-    private static func drawVolumeGlyph(at origin: CGPoint, size: CGFloat, level: Double, muted: Bool, color: NSColor) {
-        // 喇叭主体
-        let spkW = size * 0.4
-        let spkH = size * 0.5
-        let bodyX = origin.x
-        let bodyY = origin.y + (size - spkH) / 2
-        let path = NSBezierPath()
-        // 方块 + 三角组成喇叭
-        let boxW = spkW * 0.45
-        path.appendRect(NSRect(x: bodyX, y: bodyY + spkH * 0.28, width: boxW, height: spkH * 0.44))
-        path.move(to: NSPoint(x: bodyX + boxW, y: bodyY + spkH * 0.28))
-        path.line(to: NSPoint(x: bodyX + spkW, y: bodyY))
-        path.line(to: NSPoint(x: bodyX + spkW, y: bodyY + spkH))
-        path.line(to: NSPoint(x: bodyX + boxW, y: bodyY + spkH * 0.72))
-        path.close()
-        color.setFill()
-        path.fill()
+    private struct ResolvedVolumeSymbol {
+        let image: NSImage
+        let needsOverlaySlash: Bool
+        let alpha: CGFloat
+        let isSpeakerSlot: Bool
+        let speakerSlotSize: NSSize
+    }
 
-        let waveX = bodyX + spkW + size * 0.06
-        let waveCenterY = origin.y + size / 2
-        if muted {
-            // 画叉
-            let x1 = waveX + size * 0.02
-            let s = size * 0.22
-            let cross = NSBezierPath()
-            cross.lineWidth = max(1.0, size * 0.08)
-            cross.move(to: NSPoint(x: x1, y: waveCenterY - s))
-            cross.line(to: NSPoint(x: x1 + s * 2, y: waveCenterY + s))
-            cross.move(to: NSPoint(x: x1, y: waveCenterY + s))
-            cross.line(to: NSPoint(x: x1 + s * 2, y: waveCenterY - s))
-            color.setStroke()
-            cross.stroke()
-        } else {
-            // 根据音量画 1~2 条弧
-            let waveCount = level > 0.66 ? 2 : (level > 0.05 ? 1 : 0)
-            for i in 0..<waveCount {
-                let r = size * (0.16 + 0.16 * CGFloat(i))
-                let arc = NSBezierPath()
-                arc.appendArc(withCenter: NSPoint(x: waveX, y: waveCenterY), radius: r, startAngle: -55, endAngle: 55)
-                arc.lineWidth = max(1.0, size * 0.07)
-                color.setStroke()
-                arc.stroke()
+    private static func firstAvailableSymbol(_ candidates: [String], variableValue: Double? = nil, config: NSImage.SymbolConfiguration) -> NSImage? {
+        for name in candidates {
+            let base: NSImage?
+            if let v = variableValue {
+                base = NSImage(systemSymbolName: name, variableValue: v, accessibilityDescription: nil)
+            } else {
+                base = NSImage(systemSymbolName: name, accessibilityDescription: nil)
             }
+            if let img = base?.withSymbolConfiguration(config) {
+                return img
+            }
+        }
+        return nil
+    }
+
+    /// 供菜单标题等处复用的设备图标 SF Symbol 名称
+    static func volumeSymbolName(for kind: OutputDeviceKind, muted: Bool = false, isPresent: Bool = true) -> String {
+        guard isPresent else { return "speaker.slash.fill" }
+        if kind.isSpeakerGlyph && muted { return "speaker.slash.fill" }
+        for name in kind.symbolCandidates where NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil {
+            return name
+        }
+        return "speaker.wave.2.fill"
+    }
+
+    private static func volumeWaveVariableValue(for level: Double) -> Double {
+        if level <= 0.0001 { return 0.0 }
+        if level <= 0.33 { return 0.33 }
+        if level <= 0.66 { return 0.66 }
+        return 1.0
+    }
+
+    private static func resolveVolumeSymbol(kind: OutputDeviceKind, level: Double, muted: Bool, hasVolumeControl: Bool, isPresent: Bool, pointSize: CGFloat, weight: NSFont.Weight = .medium) -> ResolvedVolumeSymbol? {
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+        let refSpeaker = firstAvailableSymbol(["speaker.wave.3.fill", "speaker.wave.2.fill"], config: config)
+        let refSize = refSpeaker?.size ?? NSSize(width: ceil(pointSize * 1.6), height: ceil(pointSize * 1.15))
+
+        if !isPresent {
+            guard let img = firstAvailableSymbol(["speaker.slash.fill", "speaker.slash"], config: config) else { return nil }
+            return ResolvedVolumeSymbol(image: img, needsOverlaySlash: false, alpha: 0.4, isSpeakerSlot: true, speakerSlotSize: refSize)
+        }
+
+        if kind.isSpeakerGlyph {
+            if muted {
+                guard let img = firstAvailableSymbol(["speaker.slash.fill", "speaker.slash"], config: config) else { return nil }
+                return ResolvedVolumeSymbol(image: img, needsOverlaySlash: false, alpha: 1.0, isSpeakerSlot: true, speakerSlotSize: refSize)
+            }
+            if !hasVolumeControl {
+                guard let img = firstAvailableSymbol(["speaker.wave.2.fill", "speaker.fill"], config: config) else { return nil }
+                return ResolvedVolumeSymbol(image: img, needsOverlaySlash: false, alpha: 1.0, isSpeakerSlot: true, speakerSlotSize: refSize)
+            }
+            let vv = volumeWaveVariableValue(for: level)
+            guard let img = firstAvailableSymbol(["speaker.wave.3.fill", "speaker.wave.2.fill"], variableValue: vv, config: config) else { return nil }
+            return ResolvedVolumeSymbol(image: img, needsOverlaySlash: false, alpha: 1.0, isSpeakerSlot: true, speakerSlotSize: refSize)
+        }
+
+        // 具体硬件设备图标（AirPods / 耳机 / HomePod / 显示器 / AirPlay 等）
+        guard let img = firstAvailableSymbol(kind.symbolCandidates + ["headphones", "speaker.wave.2.fill"], config: config) else { return nil }
+        return ResolvedVolumeSymbol(
+            image: img,
+            needsOverlaySlash: muted,
+            alpha: muted ? 0.65 : 1.0,
+            isSpeakerSlot: false,
+            speakerSlotSize: img.size
+        )
+    }
+
+    /// 带透明镂空边的斜杠（从左上到右下），适配深浅色菜单栏的 template 图标。
+    private static func drawKnockoutSlash(in rect: NSRect, color: NSColor) {
+        let insetX = rect.width * 0.14
+        let insetY = rect.height * 0.12
+        let start = NSPoint(x: rect.minX + insetX, y: rect.maxY - insetY)
+        let end = NSPoint(x: rect.maxX - insetX, y: rect.minY + insetY)
+
+        let lineWidth = max(1.0, min(rect.width, rect.height) * 0.08)
+        let path = NSBezierPath()
+        path.move(to: start)
+        path.line(to: end)
+        path.lineCapStyle = .round
+
+        if let cgCtx = NSGraphicsContext.current?.cgContext {
+            cgCtx.saveGState()
+            cgCtx.setBlendMode(.clear)
+            path.lineWidth = lineWidth + max(1.2, lineWidth * 1.15)
+            path.stroke()
+            cgCtx.restoreGState()
+        }
+
+        color.setStroke()
+        path.lineWidth = lineWidth
+        path.stroke()
+    }
+
+    /// 供下拉菜单使用的设备类型状态图标（template 位图）。
+    static func volumeMenuIcon(for kind: OutputDeviceKind, level: Double = 0.7, muted: Bool = false, hasVolumeControl: Bool = true, isPresent: Bool = true, pointSize: CGFloat = 13) -> NSImage? {
+        guard let resolved = resolveVolumeSymbol(
+            kind: kind,
+            level: level,
+            muted: muted,
+            hasVolumeControl: hasVolumeControl,
+            isPresent: isPresent,
+            pointSize: pointSize,
+            weight: .medium
+        ) else { return nil }
+
+        let size = resolved.image.size
+        return makeBitmapImage(size: size, isTemplate: true) {
+            let rect = NSRect(origin: .zero, size: size)
+            resolved.image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: resolved.alpha)
+            if resolved.needsOverlaySlash {
+                drawKnockoutSlash(in: rect, color: .controlTextColor)
+            }
+        }
+    }
+
+    private static func volumeGlyphMetrics(sample: VolumeSample?, iconSize: CGFloat) -> (symbol: ResolvedVolumeSymbol?, width: CGFloat, height: CGFloat) {
+        let pointSize = max(6, (iconSize * 0.92 * 2).rounded() / 2)
+        let isPresent = sample?.isPresent ?? false
+        let kind = sample?.kind ?? .builtInSpeaker
+        let level = sample?.volume ?? 0
+        let muted = sample?.effectivelyMuted ?? false
+        let hasVol = sample?.hasVolumeControl ?? false
+        guard let resolved = resolveVolumeSymbol(
+            kind: kind,
+            level: level,
+            muted: muted,
+            hasVolumeControl: hasVol,
+            isPresent: isPresent,
+            pointSize: pointSize,
+            weight: .medium
+        ) else {
+            return (nil, iconSize, iconSize)
+        }
+        let w = resolved.isSpeakerSlot ? resolved.speakerSlotSize.width : resolved.image.size.width
+        let h = max(iconSize, resolved.image.size.height)
+        return (resolved, ceil(w), h)
+    }
+
+    private static func drawVolumeGlyph(resolved: ResolvedVolumeSymbol, in slotRect: NSRect, color: NSColor, centerInSlot: Bool) {
+        let imgSize = resolved.image.size
+        let drawX: CGFloat
+        if centerInSlot || !resolved.isSpeakerSlot {
+            drawX = slotRect.minX + (slotRect.width - imgSize.width) / 2
+        } else {
+            // 喇叭模式横向布局：左对齐固定槽位，保证静音/调音量时喇叭主体位置不抖动
+            drawX = slotRect.minX
+        }
+        let drawY = slotRect.minY + (slotRect.height - imgSize.height) / 2
+        let drawRect = NSRect(x: drawX, y: drawY, width: imgSize.width, height: imgSize.height)
+
+        resolved.image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: resolved.alpha)
+        if resolved.needsOverlaySlash {
+            drawKnockoutSlash(in: drawRect, color: color)
         }
     }
 
@@ -1013,13 +1279,19 @@ enum ComponentRenderer {
         let sample = ctx.sample
         let level = sample?.volume ?? 0
         let muted = sample?.effectivelyMuted ?? false
+        let hasVol = sample?.hasVolumeControl ?? false
 
         var numText = ""
         var unitText = ""
         switch settings.volumeValueStyle {
         case .percent:
-            numText = formatNumber(muted ? 0 : Double(sample?.volumePercent ?? 0), decimals: settings.volumeDecimals, intDigits: settings.volumeIntDigits)
-            unitText = "%"
+            if sample == nil || !hasVol {
+                numText = "--"
+                unitText = ""
+            } else {
+                numText = formatNumber(muted ? 0 : Double(sample?.volumePercent ?? 0), decimals: settings.volumeDecimals, intDigits: settings.volumeIntDigits)
+                unitText = "%"
+            }
         case .bar, .hidden: break
         }
 
@@ -1028,6 +1300,7 @@ enum ComponentRenderer {
         // 图标大小 = 基准 * 用户缩放（不再因 Icon Only 自动放大）
         let baseIconSize = max(9, round(menuBarHeight * 0.62))
         let iconSize = max(6, round(baseIconSize * settings.volumeIconScale))
+        let glyph = showIcon ? volumeGlyphMetrics(sample: sample, iconSize: iconSize) : (symbol: nil, width: 0, height: 0)
         let numW = hasText ? (numText as NSString).size(withAttributes: attrs).width : 0
         let unitW = (hasText && !unitText.isEmpty) ? (unitText as NSString).size(withAttributes: unitAttrs).width : 0
         let valWidth = numW + unitW
@@ -1045,45 +1318,47 @@ enum ComponentRenderer {
             let barW = round(menuBarHeight * 1.6)
             let barH = max(3, round(menuBarHeight * 0.16))
             let gap: CGFloat = showIcon ? 3 : 0
-            let iconW = showIcon ? iconSize : 0
+            let iconW = showIcon ? glyph.width : 0
             let totalWidth = iconW + gap + barW
-            return NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
-                if showIcon {
-                    drawVolumeGlyph(at: NSPoint(x: 0, y: (menuBarHeight - iconSize) / 2), size: iconSize, level: level, muted: muted, color: color)
+            return makeBitmapImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), isTemplate: true) {
+                if showIcon, let sym = glyph.symbol {
+                    let slot = NSRect(x: 0, y: (menuBarHeight - glyph.height) / 2, width: glyph.width, height: glyph.height)
+                    drawVolumeGlyph(resolved: sym, in: slot, color: color, centerInSlot: false)
                 }
                 let barY = (menuBarHeight - barH) / 2
                 let track = NSBezierPath(roundedRect: NSRect(x: iconW + gap, y: barY, width: barW, height: barH), xRadius: barH / 2, yRadius: barH / 2)
                 color.withAlphaComponent(0.28).setFill(); track.fill()
-                let fillW = barW * CGFloat(muted ? 0 : level)
+                let fillW = barW * CGFloat((muted || !hasVol) ? 0 : level)
                 if fillW > 0.5 {
                     let fill = NSBezierPath(roundedRect: NSRect(x: iconW + gap, y: barY, width: fillW, height: barH), xRadius: barH / 2, yRadius: barH / 2)
                     color.setFill(); fill.fill()
                 }
-                return true
             }
         }
 
         if settings.volumeLayoutStyle == .vertical && showIcon && hasText {
-            let width = max(iconSize, valWidth)
-            let contentH = iconSize + valHeight
+            let width = max(glyph.width, valWidth)
+            let contentH = glyph.height + valHeight
             let topPadding = (menuBarHeight - contentH) / 2
-            return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
-                drawVolumeGlyph(at: NSPoint(x: (width - iconSize) / 2, y: topPadding + valHeight), size: iconSize, level: level, muted: muted, color: color)
+            return makeBitmapImage(size: NSSize(width: ceil(width), height: menuBarHeight), isTemplate: true) {
+                if let sym = glyph.symbol {
+                    let slot = NSRect(x: (width - glyph.width) / 2, y: topPadding + valHeight, width: glyph.width, height: glyph.height)
+                    drawVolumeGlyph(resolved: sym, in: slot, color: color, centerInSlot: true)
+                }
                 drawValue(atX: (width - valWidth) / 2, y: topPadding)
-                return true
             }
         } else {
             let gap: CGFloat = (showIcon && hasText) ? 3 : 0
-            let iconW = showIcon ? iconSize : 0
+            let iconW = showIcon ? glyph.width : 0
             let totalWidth = iconW + gap + valWidth
-            return NSImage(size: NSSize(width: ceil(max(totalWidth, iconW)), height: menuBarHeight), flipped: false) { _ in
-                if showIcon {
-                    drawVolumeGlyph(at: NSPoint(x: 0, y: (menuBarHeight - iconSize) / 2), size: iconSize, level: level, muted: muted, color: color)
+            return makeBitmapImage(size: NSSize(width: ceil(max(totalWidth, iconW)), height: menuBarHeight), isTemplate: true) {
+                if showIcon, let sym = glyph.symbol {
+                    let slot = NSRect(x: 0, y: (menuBarHeight - glyph.height) / 2, width: glyph.width, height: glyph.height)
+                    drawVolumeGlyph(resolved: sym, in: slot, color: color, centerInSlot: false)
                 }
                 if hasText {
                     drawValue(atX: iconW + gap, y: (menuBarHeight - valHeight) / 2)
                 }
-                return true
             }
         }
     }
@@ -1157,7 +1432,7 @@ enum ComponentRenderer {
         let totalW = prefixW + prefixGap + speedImage.size.width
         let mode = ctx.status.connected ? ctx.status.mode : ""
 
-        return NSImage(size: NSSize(width: ceil(totalW), height: menuBarHeight), flipped: false) { _ in
+        return makeBitmapImage(size: NSSize(width: ceil(totalW), height: menuBarHeight), isTemplate: true) {
             var x: CGFloat = 0
             if showIcon {
                 drawProxyModeGlyph(at: NSPoint(x: x, y: (menuBarHeight - iconSize) / 2), size: iconSize, mode: mode, color: color)
@@ -1169,7 +1444,6 @@ enum ComponentRenderer {
             }
             x += prefixGap
             speedImage.draw(at: NSPoint(x: x, y: 0), from: .zero, operation: .sourceOver, fraction: 1.0)
-            return true
         }
     }
 
@@ -1207,9 +1481,8 @@ enum ComponentRenderer {
                 let text = connected ? "↕\(totalNum)\(totalUnit)" : "proxy --"
                 let size = (text as NSString).size(withAttributes: attrs)
                 let yOffset = (menuBarHeight - size.height) / 2
-                return NSImage(size: NSSize(width: ceil(size.width), height: menuBarHeight), flipped: false) { _ in
+                return makeBitmapImage(size: NSSize(width: ceil(size.width), height: menuBarHeight), isTemplate: true) {
                     (text as NSString).draw(at: NSPoint(x: 0, y: yOffset), withAttributes: attrs)
-                    return true
                 }
             }
 
@@ -1217,9 +1490,8 @@ enum ComponentRenderer {
             let width = (m.symW + symGap) + m.numW + unitGap + m.unitW
             let lh = settings.proxyFontSize + 2
             let yOffset = (menuBarHeight - lh) / 2
-            return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+            return makeBitmapImage(size: NSSize(width: ceil(width), height: menuBarHeight), isTemplate: true) {
                 drawSpeedLine(totalLine, at: yOffset, symColW: m.symW, numColW: m.numW, unitColW: m.unitW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
-                return true
             }
         }
 
@@ -1247,19 +1519,17 @@ enum ComponentRenderer {
             let text = connected ? "↑\(upNum)\(upUnit) ↓\(downNum)\(downUnit)" : "proxy --"
             let size = (text as NSString).size(withAttributes: attrs)
             let yOffset = (menuBarHeight - size.height) / 2
-            return NSImage(size: NSSize(width: ceil(size.width), height: menuBarHeight), flipped: false) { _ in
+            return makeBitmapImage(size: NSSize(width: ceil(size.width), height: menuBarHeight), isTemplate: true) {
                 (text as NSString).draw(at: NSPoint(x: 0, y: yOffset), withAttributes: attrs)
-                return true
             }
         }
 
         let width = (symColW + symGap) + numColW + unitGap + unitColW
         let totalTextHeight = lineHeight * 2
         let topPadding = (menuBarHeight - totalTextHeight) / 2
-        return NSImage(size: NSSize(width: ceil(width), height: menuBarHeight), flipped: false) { _ in
+        return makeBitmapImage(size: NSSize(width: ceil(width), height: menuBarHeight), isTemplate: true) {
             drawSpeedLine(upLine, at: topPadding + lineHeight, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
             drawSpeedLine(downLine, at: topPadding, symColW: symColW, numColW: numColW, unitColW: unitColW, baseX: 0, attrs: attrs, unitAttrs: unitAttrs)
-            return true
         }
     }
 
@@ -1278,13 +1548,10 @@ enum ComponentRenderer {
             let aspect = icon.size.width > 0 ? icon.size.width / max(1, icon.size.height) : 1
             let iconW = max(8, round(iconH * aspect))
             let imgW = max(iconW, round(iconH))
-            let img = NSImage(size: NSSize(width: imgW, height: menuBarHeight), flipped: false) { _ in
+            return makeBitmapImage(size: NSSize(width: imgW, height: menuBarHeight), isTemplate: icon.isTemplate) {
                 let rect = NSRect(x: (imgW - iconW) / 2, y: (menuBarHeight - iconH) / 2, width: iconW, height: iconH)
                 icon.draw(in: rect)
-                return true
             }
-            img.isTemplate = icon.isTemplate
-            return img
         }
 
         // 显示名称则用本地化全名，否则用简短标识
@@ -1298,9 +1565,8 @@ enum ComponentRenderer {
         let imgWidth = ceil(max(size.width, 8))
         let yOffset = (menuBarHeight - size.height) / 2
         let xOffset = (imgWidth - size.width) / 2
-        return NSImage(size: NSSize(width: imgWidth, height: menuBarHeight), flipped: false) { _ in
+        return makeBitmapImage(size: NSSize(width: imgWidth, height: menuBarHeight), isTemplate: true) {
             (text as NSString).draw(at: NSPoint(x: xOffset, y: yOffset), withAttributes: attrs)
-            return true
         }
     }
 
@@ -1358,6 +1624,17 @@ enum ComponentRenderer {
         )
     }
 
+    /// 判断当前曲目是否需要滚动（仅在开启滚动模式且歌名实际超出宽度时才需要 30fps 驱动）
+    static func nowPlayingNeedsScroll(sample: NowPlayingSample?) -> Bool {
+        let settings = Settings.shared
+        guard settings.nowPlayingOverflow == .scroll,
+              let sample = sample, sample.isPlaying else { return false }
+        let textRegionW = settings.nowPlayingTextWidth
+        guard textRegionW > 0 else { return false }
+        let titleAttrs: [NSAttributedString.Key: Any] = [.font: settings.resolvedNowPlayingFont]
+        return (sample.title as NSString).size(withAttributes: titleAttrs).width > textRegionW
+    }
+
     /// 渲染正在播放组件；返回图像与是否为模板图（含彩色封面或自定义进度条颜色时为 false）。
     static func renderNowPlaying(ctx: NowPlayingContext, menuBarHeight: CGFloat) -> (image: NSImage, isTemplate: Bool) {
         let settings = Settings.shared
@@ -1369,11 +1646,9 @@ enum ComponentRenderer {
         guard let sample = ctx.sample, sample.isPlaying else {
             let glyph = "♪"
             let size = (glyph as NSString).size(withAttributes: attrs)
-            let img = NSImage(size: NSSize(width: ceil(size.width + 2), height: menuBarHeight), flipped: false) { _ in
+            let img = makeBitmapImage(size: NSSize(width: ceil(size.width + 2), height: menuBarHeight), isTemplate: true) {
                 (glyph as NSString).draw(at: NSPoint(x: 1, y: (menuBarHeight - size.height) / 2), withAttributes: attrs)
-                return true
             }
-            img.isTemplate = true
             return (img, true)
         }
 
@@ -1411,7 +1686,6 @@ enum ComponentRenderer {
         }
         let leftStr = timeText(leftMode)
         let rightStr = timeText(rightMode)
-        let leftW = leftStr.isEmpty ? 0 : (leftStr as NSString).size(withAttributes: timeAttrs).width
         let rightW = rightStr.isEmpty ? 0 : (rightStr as NSString).size(withAttributes: timeAttrs).width
         let timesVisible = !leftStr.isEmpty || !rightStr.isEmpty
 
@@ -1507,7 +1781,8 @@ enum ComponentRenderer {
         }
         let forceColor = showProgress && settings.nowPlayingProgressColor != .accent
 
-        let img = NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+        let isTemplate = !hasArtwork && !forceColor
+        let img = makeBitmapImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), isTemplate: isTemplate) {
             if hasArtwork, let art = sample.artwork {
                 let artY = (menuBarHeight - artSize) / 2
                 drawNowPlayingArtwork(at: NSPoint(x: 0, y: artY), size: artSize, image: art)
@@ -1522,7 +1797,7 @@ enum ComponentRenderer {
                 NSBezierPath(rect: NSRect(x: textX, y: 0, width: textRegionW, height: menuBarHeight)).addClip()
                 let gap: CGFloat = 24
                 let cycle = naturalTitleW + gap
-                let offset = (CGFloat(CFAbsoluteTimeGetCurrent()) * 18).truncatingRemainder(dividingBy: cycle)
+                let offset = ctx.freezeScroll ? 0 : (CGFloat(CFAbsoluteTimeGetCurrent()) * 18).truncatingRemainder(dividingBy: cycle)
                 (drawnTitle as NSString).draw(at: NSPoint(x: textX - offset, y: titleY), withAttributes: titleAttrs)
                 NSGraphicsContext.restoreGraphicsState()
             } else {
@@ -1545,11 +1820,7 @@ enum ComponentRenderer {
                     NSBezierPath(rect: NSRect(x: barX, y: barY, width: barW * CGFloat(progress), height: progressH)).fill()
                 }
             }
-            return true
         }
-
-        let isTemplate = !hasArtwork && !forceColor
-        img.isTemplate = isTemplate
         return (img, isTemplate)
     }
 
@@ -1580,11 +1851,11 @@ enum ComponentRenderer {
         let maxHeight = max(4.0, menuBarHeight - verticalPadding * 2)
         let isTemplate = (colorMode == .system || (style == .waveform && colorMode == .gradient))
 
-        let img = NSImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), flipped: false) { _ in
+        let img = makeBitmapImage(size: NSSize(width: ceil(totalWidth), height: menuBarHeight), isTemplate: isTemplate) {
             switch style {
             case .spectrum, .mirror, .minimal:
                 let effectiveBands = (style == .minimal) ? min(8, bandCount) : bandCount
-                guard effectiveBands > 0 else { return true }
+                guard effectiveBands > 0 else { return }
                 let spacing: CGFloat = (style == .minimal) ? 2.5 : 1.5
                 let totalSpacing = CGFloat(effectiveBands - 1) * spacing
                 let rawBarW = max(1.5, (totalWidth - totalSpacing) / CGFloat(effectiveBands))
@@ -1639,9 +1910,7 @@ enum ComponentRenderer {
                 strokeColor.setStroke()
                 path.stroke()
             }
-            return true
         }
-        img.isTemplate = isTemplate
         return (img, isTemplate)
     }
 

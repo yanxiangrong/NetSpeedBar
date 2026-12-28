@@ -22,6 +22,9 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
     // 自动增益状态与物理时间基准
     private var peakTracker: Float = 0.6
     private var lastProcessTime: Double = 0
+    /// 当前输入是否低于静音门限且所有频段已归零（用于静音期降频探测）
+    private(set) var isSilent: Bool = true
+    private var allZero: Bool = true
 
     init() {
         let size = Self.fftSize
@@ -60,6 +63,7 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
         if currentBandCount != bandCount {
             currentBandCount = bandCount
             smoothedValues = [Float](repeating: 0, count: bandCount)
+            allZero = true
         }
 
         // 计算物理时间增量 dt，并以 30 FPS (0.0333s) 为基准时间常数进行物理自适应归一化
@@ -78,11 +82,11 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
         // 计算 RMS 检查静音门限（数字微弱静音）
         var rms: Float = 0
         vDSP_rmsqv(inputBuffer, 1, &rms, vDSP_Length(size))
-        var maxPcm: Float = 0
-        vDSP_maxmgv(inputBuffer, 1, &maxPcm, vDSP_Length(size))
         if rms < 0.00003 {
             return decayValues(timeRatio: timeRatio)
         }
+        isSilent = false
+        allZero = false
 
         // 应用加窗: windowedBuffer = inputBuffer * window
         vDSP_vmul(inputBuffer, 1, window, 1, &windowedBuffer, 1, vDSP_Length(size))
@@ -161,13 +165,20 @@ final class AudioFFTAnalyzer: @unchecked Sendable {
 
     /// 对各频段进行衰减（当没有音频或静音时，自适应物理时间）
     private func decayValues(timeRatio: Float) -> [Float] {
+        isSilent = true
+        if allZero { return smoothedValues }
         let silentRetention = pow(0.72, timeRatio)
+        var anyNonZero = false
         for i in 0..<smoothedValues.count {
-            smoothedValues[i] *= silentRetention
-            if smoothedValues[i] < 0.005 {
+            let v = smoothedValues[i] * silentRetention
+            if v < 0.005 {
                 smoothedValues[i] = 0.0
+            } else {
+                smoothedValues[i] = v
+                anyNonZero = true
             }
         }
+        allZero = !anyNonZero
         return smoothedValues
     }
 

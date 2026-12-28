@@ -77,10 +77,6 @@ final class IMESettingsView: SettingsFormView {
     }
 
     override func updatePreview() {
-        guard Settings.shared.showIME else {
-            setPreviewMessage(L("Not available"))
-            return
-        }
         let sample = IMEMonitor.snapshot() ?? PreviewSamples.ime
         let ctx = ComponentRenderer.IMEContext(sample: sample, systemIcon: IMEMonitor.currentIconImage())
         setPreviewImage(ComponentRenderer.renderIME(ctx: ctx, menuBarHeight: PreviewLayout.menuBarHeight))

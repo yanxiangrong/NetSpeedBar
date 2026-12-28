@@ -126,14 +126,9 @@ enum PowerMonitor {
 
     // MARK: - Low Power Mode
 
-    /// 当前是否处于低电量模式（读取 pmset -g）
+    /// 当前是否处于低电量模式（直接读取 ProcessInfo，零子进程开销）
     static func isLowPowerMode() -> Bool {
-        guard let out = runCommand("/usr/bin/pmset", ["-g"]) else { return false }
-        // 输出形如： lowpowermode         1
-        for line in out.components(separatedBy: "\n") where line.contains("lowpowermode") {
-            return line.contains("1")
-        }
-        return false
+        ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     /// 切换低电量模式。需要管理员权限（通过 osascript 提权执行 pmset）。

@@ -157,14 +157,7 @@ final class CPUSettingsView: SettingsFormView {
     }
 
     override func updatePreview() {
-        let s = Settings.shared
-        guard s.showCPU else {
-            setPreviewMessage(L("Not available"))
-            return
-        }
-
-        let image = ComponentPreview.image(for: "cpu")
-        if let image {
+        if let image = ComponentPreview.image(for: "cpu", ignoreEnabled: true) {
             setPreviewImage(image)
         } else {
             setPreviewMessage(L("Not available"))

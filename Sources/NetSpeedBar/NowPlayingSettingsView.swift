@@ -194,11 +194,7 @@ final class NowPlayingSettingsView: SettingsFormView {
     }
 
     override func updatePreview() {
-        guard Settings.shared.showNowPlaying else {
-            setPreviewMessage(L("Not available"))
-            return
-        }
-        let ctx = ComponentRenderer.NowPlayingContext(sample: PreviewSamples.nowPlaying)
+        let ctx = ComponentRenderer.NowPlayingContext(sample: PreviewSamples.nowPlaying, freezeScroll: true)
         let (image, _) = ComponentRenderer.renderNowPlaying(ctx: ctx, menuBarHeight: PreviewLayout.menuBarHeight)
         setPreviewImage(image)
     }

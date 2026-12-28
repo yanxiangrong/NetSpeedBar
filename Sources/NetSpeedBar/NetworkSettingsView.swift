@@ -150,11 +150,6 @@ final class NetworkSettingsView: SettingsFormView {
     }
 
     override func updatePreview() {
-        let s = Settings.shared
-        guard s.showNetwork else {
-            setPreviewMessage(L("Not available"))
-            return
-        }
         let ctx = ComponentRenderer.NetworkContext(
             upSpeed: PreviewSamples.networkUpSpeed,
             downSpeed: PreviewSamples.networkDownSpeed,

@@ -6,7 +6,7 @@ import AppKit
 /// "恢复默认"按钮。区块顺序约定为：
 ///
 /// ```
-/// 显示开关 → 能力/描述 → 内容样式 → 布局 → 字体与精度 → 刷新间隔 → 预览 → 恢复默认
+/// 预览 → 显示开关 → 能力/描述 → 内容样式 → 布局 → 字体与精度 → 刷新间隔 → 恢复默认
 /// ```
 ///
 /// 子类在 `init` 中调用 `super.init(frame:)` 之后再往 `formStack` / `previewArea`
@@ -94,6 +94,10 @@ class SettingsFormView: NSView {
         previewBox.translatesAutoresizingMaskIntoConstraints = false
         previewArea = previewBox.contentView!
         formStack.addArrangedSubview(previewBox)
+        NSLayoutConstraint.activate([
+            previewBox.widthAnchor.constraint(equalTo: formStack.widthAnchor, constant: -(Self.pageInsets.left + Self.pageInsets.right)),
+            previewArea.heightAnchor.constraint(greaterThanOrEqualToConstant: Self.previewHeight),
+        ])
     }
 
     /// 在预览之前插入内容（子类用它保证"预览 → 恢复默认"的顺序）
@@ -108,7 +112,6 @@ class SettingsFormView: NSView {
     func addRestoreButton(action: Selector) {
         let button = NSButton(title: L("Restore Defaults"), target: self, action: action)
         button.bezelStyle = .rounded
-        addBeforePreview(button)
         formStack.addArrangedSubview(button)
     }
 
@@ -410,12 +413,16 @@ class SettingsFormView: NSView {
         clearPreview()
         let imageView = NSImageView()
         imageView.image = image
-        imageView.imageScaling = .scaleNone
+        imageView.imageScaling = .scaleProportionallyDown
+        imageView.imageAlignment = .alignCenter
+        imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         imageView.translatesAutoresizingMaskIntoConstraints = false
         previewArea.addSubview(imageView)
         NSLayoutConstraint.activate([
             imageView.centerXAnchor.constraint(equalTo: previewArea.centerXAnchor),
             imageView.centerYAnchor.constraint(equalTo: previewArea.centerYAnchor),
+            imageView.leadingAnchor.constraint(greaterThanOrEqualTo: previewArea.leadingAnchor, constant: 8),
+            imageView.trailingAnchor.constraint(lessThanOrEqualTo: previewArea.trailingAnchor, constant: -8),
             imageView.topAnchor.constraint(greaterThanOrEqualTo: previewArea.topAnchor, constant: 6),
             imageView.bottomAnchor.constraint(lessThanOrEqualTo: previewArea.bottomAnchor, constant: -6),
         ])
@@ -431,6 +438,10 @@ class SettingsFormView: NSView {
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: previewArea.centerXAnchor),
             label.centerYAnchor.constraint(equalTo: previewArea.centerYAnchor),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: previewArea.leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: previewArea.trailingAnchor, constant: -8),
+            label.topAnchor.constraint(greaterThanOrEqualTo: previewArea.topAnchor, constant: 6),
+            label.bottomAnchor.constraint(lessThanOrEqualTo: previewArea.bottomAnchor, constant: -6),
         ])
     }
 }

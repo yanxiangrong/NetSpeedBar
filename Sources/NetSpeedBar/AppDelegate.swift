@@ -15,4 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppUpdater.shared.checkForUpdates(interactive: false)
         }
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        statusBarController?.shutdown()
+    }
 }

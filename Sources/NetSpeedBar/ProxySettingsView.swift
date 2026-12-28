@@ -170,11 +170,6 @@ final class ProxySettingsView: SettingsFormView {
     }
 
     override func updatePreview() {
-        let s = Settings.shared
-        guard s.showProxy else {
-            setPreviewMessage(L("Not available"))
-            return
-        }
         let ctx = ComponentRenderer.ProxyContext(status: PreviewSamples.proxy)
         setPreviewImage(ComponentRenderer.renderProxy(ctx: ctx, menuBarHeight: PreviewLayout.menuBarHeight))
     }

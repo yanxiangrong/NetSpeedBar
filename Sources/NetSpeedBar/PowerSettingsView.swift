@@ -157,11 +157,6 @@ final class PowerSettingsView: SettingsFormView {
     }
 
     override func updatePreview() {
-        let s = Settings.shared
-        guard s.showPower else {
-            setPreviewMessage(L("Not available"))
-            return
-        }
         setPreviewImage(ComponentRenderer.renderPower(ctx: PreviewSamples.power, menuBarHeight: PreviewLayout.menuBarHeight).image)
     }
 
