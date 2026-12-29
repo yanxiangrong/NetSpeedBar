@@ -188,6 +188,8 @@ enum ComponentRenderer {
         var lyric: String? = nil
         /// 当前歌词行进度（0...1）；非 nil 且开启卡拉 OK 模式时按进度从左到右擦除填充
         var lyricProgress: Double? = nil
+        /// v2 逐字分段进度（非空时每段独立高亮渲染）
+        var lyricWords: [ActiveWordProgress]? = nil
         /// 当前文本切换的时间戳（提供时滚动会先停顿片刻再从头开始）
         var scrollStartTime: CFAbsoluteTime? = nil
         /// 静态预览时固定滚动偏移为 0，避免截取到任意滚动中段
@@ -217,6 +219,12 @@ enum ComponentRenderer {
         let barCustomColorHex: String
     }
 
+    /// 单段逐字歌词在渲染行内的水平像素区间
+    struct WordSpan: Equatable {
+        let start: CGFloat
+        let end: CGFloat
+    }
+
     /// 正在播放组件上栏歌名/歌词的共享布局度量（renderNowPlaying 与 NowPlayingMarqueeView 共用）
     struct NowPlayingTitleMetrics {
         let totalWidth: CGFloat
@@ -233,8 +241,95 @@ enum ComponentRenderer {
         let visualTitleW: CGFloat
         let titleScroll: Bool
         let karaokeProgress: Double?
+        let wordSpans: [WordSpan]?
+        let wordProgresses: [Double]?
         let scrollStartTime: CFAbsoluteTime?
         let freezeScroll: Bool
+    }
+
+    /// 将 v2 逐字分段顺序对齐到实际渲染文本，测量每段精确像素区间（兼容含 kerning / 省略空格的歌词）。
+    static func computeWordSpans(text: String, words: [ActiveWordProgress], attrs: [NSAttributedString.Key: Any], maxX: CGFloat) -> [WordSpan]? {
+        guard !text.isEmpty, !words.isEmpty else { return nil }
+        let nsText = text as NSString
+        var searchLocation = 0
+        var spans: [WordSpan] = []
+        spans.reserveCapacity(words.count)
+
+        for word in words {
+            if word.text.isEmpty {
+                let x = searchLocation > 0
+                    ? min(maxX, (nsText.substring(to: searchLocation) as NSString).size(withAttributes: attrs).width)
+                    : 0
+                spans.append(WordSpan(start: x, end: x))
+                continue
+            }
+
+            let remaining = NSRange(location: searchLocation, length: max(0, nsText.length - searchLocation))
+            let found = nsText.range(of: word.text, options: [], range: remaining)
+            guard found.location != NSNotFound else {
+                // 若遇到截断（…）或文本不一致：截断时保留已匹配段，未匹配段钳位到末尾
+                let clampedEnd = maxX
+                spans.append(WordSpan(start: clampedEnd, end: clampedEnd))
+                continue
+            }
+
+            let startW = found.location > 0
+                ? (nsText.substring(to: found.location) as NSString).size(withAttributes: attrs).width
+                : 0
+            let endIdx = found.location + found.length
+            let endW = (nsText.substring(to: endIdx) as NSString).size(withAttributes: attrs).width
+            spans.append(WordSpan(start: min(maxX, max(0, startW)), end: min(maxX, max(startW, endW))))
+            searchLocation = endIdx
+        }
+
+        return spans
+    }
+
+    /// 合并当前激活的逐字高亮区间，返回合并后的水平区间、当前擦除前沿 x 以及是否是从 0 连续单段。
+    static func computeWordHighlight(spans: [WordSpan], progresses: [Double], maxX: CGFloat) -> (ranges: [(start: CGFloat, end: CGFloat)], frontierX: CGFloat, isContiguousFromZero: Bool) {
+        let count = min(spans.count, progresses.count)
+        guard count > 0 else { return ([], 0, true) }
+
+        var raw: [(start: CGFloat, end: CGFloat)] = []
+        raw.reserveCapacity(count)
+        for i in 0..<count {
+            let p = min(max(progresses[i], 0), 1)
+            guard p > 0 else { continue }
+            let s = spans[i]
+            let litEnd = min(maxX, s.start + (s.end - s.start) * CGFloat(p))
+            if litEnd - s.start > 0.05 {
+                raw.append((start: s.start, end: litEnd))
+            }
+        }
+        guard !raw.isEmpty else { return ([], 0, true) }
+
+        raw.sort { $0.start < $1.start }
+        var merged: [(start: CGFloat, end: CGFloat)] = [raw[0]]
+        for seg in raw.dropFirst() {
+            if seg.start <= merged[merged.count - 1].end + 0.5 {
+                merged[merged.count - 1].end = max(merged[merged.count - 1].end, seg.end)
+            } else {
+                merged.append(seg)
+            }
+        }
+        let frontierX = merged.last?.end ?? 0
+        let contiguous = merged.count == 1 && merged[0].start <= 0.5
+        return (merged, frontierX, contiguous)
+    }
+
+    /// 按显示区域划分 25% / 55% / 20% 计算卡拉 OK 滚动偏移。
+    static func computeKaraokeScrollOffset(focusX: CGFloat, visualTitleW: CGFloat, textRegionW: CGFloat) -> CGFloat {
+        let maxOffset = max(0, visualTitleW - textRegionW)
+        guard maxOffset > 0 else { return 0 }
+        let leftLead = textRegionW * 0.25
+        let rightTrail = textRegionW * 0.20
+        let span = visualTitleW - leftLead - rightTrail
+        guard span > 0 else {
+            let ratio = visualTitleW > 0 ? min(max(focusX / visualTitleW, 0), 1) : 0
+            return maxOffset * ratio
+        }
+        let t = min(max((focusX - leftLead) / span, 0), 1)
+        return maxOffset * t
     }
 
     // MARK: - Shared Text Layout
@@ -678,7 +773,7 @@ enum ComponentRenderer {
         case .none:
             return .zero
         case .bolt:
-            let wFactor: CGFloat = tier == .low ? 0.44 : 0.56
+            let wFactor: CGFloat = tier == .low ? 0.38 : 0.48
             return NSSize(width: max(3, round(h * wFactor)), height: max(4, round(h * 0.90)))
         case .boltH:
             return NSSize(width: max(5, round(h * 1.05)), height: max(3, round(h * 0.62)))
@@ -715,16 +810,31 @@ enum ComponentRenderer {
         }
     }
 
+    /// 充电图标与电池主体之间的水平间距
+    private static func chargingIconGap(resolved: ResolvedChargingIcon) -> CGFloat {
+        switch resolved.position {
+        case .trailing:
+            // 竖闪电自身较窄，贴近电池/正极绘制以避免撑宽布局
+            if resolved.style == .bolt {
+                return Settings.shared.batteryShowTerminal ? 0.5 : 1.0
+            }
+            return 2.0
+        case .leading:
+            return 2.0
+        case .replaceTerminal:
+            return 1.0
+        case .overlay, .frameOnly:
+            return 0
+        }
+    }
+
     /// 充电图标在电池外占用的宽度（含间距）；overlay / frameOnly / none 为 0
     private static func chargingIconReserveWidth(resolved: ResolvedChargingIcon, height: CGFloat) -> CGFloat {
         guard resolved.style != .none else { return 0 }
         switch resolved.position {
-        case .trailing, .leading:
+        case .trailing, .leading, .replaceTerminal:
             let sz = chargingIconSize(style: resolved.style, tier: resolved.tier, height: height, isOverlay: false)
-            return sz.width + 2
-        case .replaceTerminal:
-            let sz = chargingIconSize(style: resolved.style, tier: resolved.tier, height: height, isOverlay: false)
-            return sz.width + 1
+            return sz.width + chargingIconGap(resolved: resolved)
         case .overlay, .frameOnly:
             return 0
         }
@@ -745,12 +855,12 @@ enum ComponentRenderer {
         let w = rect.width; let h = rect.height
         let x = rect.minX; let y = rect.minY
         let path = NSBezierPath()
-        path.move(to: NSPoint(x: x + w * 0.58, y: y + h))
-        path.line(to: NSPoint(x: x + w * 0.10, y: y + h * 0.52))
-        path.line(to: NSPoint(x: x + w * 0.44, y: y + h * 0.52))
-        path.line(to: NSPoint(x: x + w * 0.30, y: y))
-        path.line(to: NSPoint(x: x + w * 0.90, y: y + h * 0.56))
-        path.line(to: NSPoint(x: x + w * 0.54, y: y + h * 0.56))
+        path.move(to: NSPoint(x: x + w * 0.60, y: y + h))
+        path.line(to: NSPoint(x: x + w * 0.02, y: y + h * 0.52))
+        path.line(to: NSPoint(x: x + w * 0.43, y: y + h * 0.52))
+        path.line(to: NSPoint(x: x + w * 0.28, y: y))
+        path.line(to: NSPoint(x: x + w * 0.98, y: y + h * 0.56))
+        path.line(to: NSPoint(x: x + w * 0.56, y: y + h * 0.56))
         path.close()
         color.setFill(); path.fill()
     }
@@ -1139,7 +1249,7 @@ enum ComponentRenderer {
         switch resolved.position {
         case .trailing:
             let iconRect = NSRect(
-                x: bodyOriginX + fullBatteryWidth + 2,
+                x: bodyOriginX + fullBatteryWidth + chargingIconGap(resolved: resolved),
                 y: origin.y + (height - iconSize.height) / 2,
                 width: iconSize.width,
                 height: iconSize.height
@@ -2274,6 +2384,16 @@ enum ComponentRenderer {
         let visualTitleW = (!titleScroll && settings.nowPlayingTextAlign == .justified && titleAttrs[.kern] != nil)
             ? textRegionW
             : naturalTitleW
+        let wordSpans: [WordSpan]?
+        let wordProgresses: [Double]?
+        if karaokeProgress != nil, let words = ctx.lyricWords, !words.isEmpty,
+           let spans = computeWordSpans(text: drawnTitle, words: words, attrs: titleAttrs, maxX: visualTitleW) {
+            wordSpans = spans
+            wordProgresses = words.map(\.progress)
+        } else {
+            wordSpans = nil
+            wordProgresses = nil
+        }
 
         return NowPlayingTitleMetrics(
             totalWidth: totalWidth,
@@ -2290,6 +2410,8 @@ enum ComponentRenderer {
             visualTitleW: visualTitleW,
             titleScroll: titleScroll,
             karaokeProgress: karaokeProgress,
+            wordSpans: wordSpans,
+            wordProgresses: wordProgresses,
             scrollStartTime: ctx.scrollStartTime,
             freezeScroll: ctx.freezeScroll
         )
@@ -2462,6 +2584,13 @@ enum ComponentRenderer {
                 let visualTitleW = (!titleScroll && settings.nowPlayingTextAlign == .justified && titleAttrs[.kern] != nil)
                     ? textRegionW
                     : naturalTitleW
+                let wordHighlight: (ranges: [(start: CGFloat, end: CGFloat)], frontierX: CGFloat, isContiguousFromZero: Bool)?
+                if karaokeProgress != nil, let words = ctx.lyricWords, !words.isEmpty,
+                   let spans = computeWordSpans(text: drawnTitle, words: words, attrs: titleAttrs, maxX: visualTitleW) {
+                    wordHighlight = computeWordHighlight(spans: spans, progresses: words.map(\.progress), maxX: visualTitleW)
+                } else {
+                    wordHighlight = nil
+                }
 
                 let drawX: CGFloat
                 if titleScroll {
@@ -2470,11 +2599,10 @@ enum ComponentRenderer {
                     let offset: CGFloat
                     if ctx.freezeScroll {
                         offset = 0
+                    } else if let wh = wordHighlight {
+                        offset = computeKaraokeScrollOffset(focusX: wh.frontierX, visualTitleW: visualTitleW, textRegionW: textRegionW)
                     } else if let p = karaokeProgress {
-                        // 匀速滚动：on-screen 擦除前沿严格等于 textRegionW * p，句中无突启突停拐点
-                        let clamped = CGFloat(min(max(p, 0), 1))
-                        let maxOffset = max(0, visualTitleW - textRegionW)
-                        offset = maxOffset * clamped
+                        offset = computeKaraokeScrollOffset(focusX: visualTitleW * CGFloat(p), visualTitleW: visualTitleW, textRegionW: textRegionW)
                     } else if let start = ctx.scrollStartTime {
                         // 新歌词/歌名出现后短暂停留 0.6s，再从头开始滚动
                         let elapsed = max(0, CFAbsoluteTimeGetCurrent() - start - 0.6)
@@ -2495,13 +2623,26 @@ enum ComponentRenderer {
                     dimAttrs[.foregroundColor] = NSColor.controlTextColor.withAlphaComponent(0.5)
                     (drawnTitle as NSString).draw(at: NSPoint(x: drawX, y: titleY), withAttributes: dimAttrs)
 
-                    // 顶层：已唱部分按进度裁剪为 100% 实色
-                    let litW = visualTitleW * CGFloat(p)
-                    if litW > 0.5 {
-                        NSGraphicsContext.saveGraphicsState()
-                        NSBezierPath(rect: NSRect(x: drawX, y: titleClipY, width: litW, height: titleClipH)).addClip()
-                        (drawnTitle as NSString).draw(at: NSPoint(x: drawX, y: titleY), withAttributes: titleAttrs)
-                        NSGraphicsContext.restoreGraphicsState()
+                    // 顶层：逐字多段裁剪或整行擦除裁剪为 100% 实色
+                    if let wh = wordHighlight {
+                        let clipPath = NSBezierPath()
+                        for seg in wh.ranges where seg.end - seg.start > 0.5 {
+                            clipPath.appendRect(NSRect(x: drawX + seg.start, y: titleClipY, width: seg.end - seg.start, height: titleClipH))
+                        }
+                        if !clipPath.isEmpty {
+                            NSGraphicsContext.saveGraphicsState()
+                            clipPath.addClip()
+                            (drawnTitle as NSString).draw(at: NSPoint(x: drawX, y: titleY), withAttributes: titleAttrs)
+                            NSGraphicsContext.restoreGraphicsState()
+                        }
+                    } else {
+                        let litW = visualTitleW * CGFloat(p)
+                        if litW > 0.5 {
+                            NSGraphicsContext.saveGraphicsState()
+                            NSBezierPath(rect: NSRect(x: drawX, y: titleClipY, width: litW, height: titleClipH)).addClip()
+                            (drawnTitle as NSString).draw(at: NSPoint(x: drawX, y: titleY), withAttributes: titleAttrs)
+                            NSGraphicsContext.restoreGraphicsState()
+                        }
                     }
                 } else {
                     (drawnTitle as NSString).draw(at: NSPoint(x: drawX, y: titleY), withAttributes: titleAttrs)

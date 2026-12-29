@@ -422,7 +422,7 @@ enum L10n {
         "Lyrics WS: starting on %d…": "歌词 WS：正在启动 %d…",
         "Lyrics WS error: %@": "歌词 WS 错误：%@",
         "Lyrics WS: Stopped": "歌词 WS：未启动",
-        "Listens on 127.0.0.1 only. Displays pushed lyrics in the title slot, falling back to the song title when idle or no lyric line is active. Accepts plain text, JSON {\"lyric\":\"...\"}, or LRC {\"lrc\":\"...\"}.": "仅监听 127.0.0.1。在歌名栏替换显示推送的歌词；无歌词或尚未开始唱时显示歌名。支持纯文本、JSON {\"lyric\":\"...\"} 及 LRC {\"lrc\":\"...\"}。",
+        "Listens on ws://127.0.0.1:<port>/lyrics (Desktop Lyrics Protocol v2). Supports {\"type\":\"lyrics\",\"version\":2,\"lines\":[...]} with optional per-word timing and {\"type\":\"clear\"}.": "监听 ws://127.0.0.1:<port>/lyrics（桌面歌词协议 v2）。支持 {\"type\":\"lyrics\",\"version\":2,\"lines\":[...]}（含逐字时间轴）及 {\"type\":\"clear\"}。",
     ]
 }
 

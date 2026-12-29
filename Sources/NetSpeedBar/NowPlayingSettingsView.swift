@@ -155,7 +155,7 @@ final class NowPlayingSettingsView: SettingsFormView, NSTextFieldDelegate {
         lyricsStatusLabel.font = .systemFont(ofSize: 11)
         lyricsStatusLabel.textColor = .secondaryLabelColor
         lyricsPortRow.addArrangedSubview(lyricsStatusLabel)
-        let lyricsNote = makeNote(L("Listens on 127.0.0.1 only. Displays pushed lyrics in the title slot, falling back to the song title when idle or no lyric line is active. Accepts plain text, JSON {\"lyric\":\"...\"}, or LRC {\"lrc\":\"...\"}."))
+        let lyricsNote = makeNote(L("Listens on ws://127.0.0.1:<port>/lyrics (Desktop Lyrics Protocol v2). Supports {\"type\":\"lyrics\",\"version\":2,\"lines\":[...]} with optional per-word timing and {\"type\":\"clear\"}."))
         addSection(title: L("Lyrics"), rows: [
             lyricsCheckbox,
             lyricsKaraokeCheckbox,

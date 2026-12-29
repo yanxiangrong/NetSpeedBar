@@ -1,2 +1,38 @@
+# Swift / SPM
 .build/
 .swiftpm/
+Package.resolved
+
+# Build & Packaging Artifacts
+dist/
+*.app
+*.zip
+*.dmg
+*.dSYM/
+*.dSYM.zip
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+xcuserdata/
+
+# macOS
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local environment / secrets
+.env
+.env.*
+*.p12
+*.cer
+*.mobileprovision

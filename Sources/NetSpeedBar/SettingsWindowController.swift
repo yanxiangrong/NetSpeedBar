@@ -18,7 +18,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var imeView: IMESettingsView!
     private var audioVisualizerView: AudioVisualizerSettingsView!
     private var nowPlayingView: NowPlayingSettingsView!
+    private var scrollView: NSScrollView!
     private var currentTab = "general"
+
+    /// 翻转坐标系容器，确保内容高度小于窗口时仍贴顶对齐
+    private final class FlippedDocumentView: NSView {
+        override var isFlipped: Bool { true }
+    }
 
     static func show() {
         if let existing = instance {
@@ -36,15 +42,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     convenience init() {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: SettingsWindowController.contentWidth, height: 300),
-            styleMask: [.titled, .closable],
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = L("NetSpeedBar Settings")
+        window.contentMinSize = NSSize(width: 520, height: 280)
         window.center()
         self.init(window: window)
 
         window.delegate = self
+
+        scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        window.contentView = scrollView
 
         generalView = GeneralSettingsView()
         networkView = NetworkSettingsView()
@@ -116,27 +131,49 @@ imeView = IMESettingsView()
         default: newView = generalView
         }
 
-        // 先固定内容宽度再测量高度：含自动换行文字的视图在宽度未定时 fittingSize 高度会算错。
-        // 关键：measure 前必须关闭 translatesAutoresizingMaskIntoConstraints，
-        // 否则零尺寸 frame 生成的必需约束会把 fittingSize 高度压成 0，导致内容被截断。
-        let targetWidth: CGFloat = Self.contentWidth
+        guard let window = window else { return }
+
+        // 先从旧的 documentView 摘除并固定当前内容宽度测量高度：
+        // 切换标签页时保留用户调整过的窗口宽度，高度按内容自适应并限制在屏幕可见高度内。
+        newView.removeFromSuperview()
+        let currentWidth = window.contentLayoutRect.width
+        let targetWidth = max(window.contentMinSize.width, currentWidth > 0 ? currentWidth : Self.contentWidth)
         newView.translatesAutoresizingMaskIntoConstraints = false
         let widthConstraint = newView.widthAnchor.constraint(equalToConstant: targetWidth)
         widthConstraint.isActive = true
         newView.layoutSubtreeIfNeeded()
         let fittingHeight = newView.fittingSize.height
         widthConstraint.isActive = false
-        let newSize = NSSize(width: targetWidth, height: max(200, ceil(fittingHeight)))
 
-        guard let window = window else { return }
+        let maxContentHeight: CGFloat
+        if let screen = window.screen ?? NSScreen.main {
+            let chromeHeight = max(0, window.frame.height - window.contentLayoutRect.height)
+            maxContentHeight = max(window.contentMinSize.height, screen.visibleFrame.height - chromeHeight - 20)
+        } else {
+            maxContentHeight = max(window.contentMinSize.height, ceil(fittingHeight))
+        }
+        let newSize = NSSize(width: targetWidth, height: max(window.contentMinSize.height, min(ceil(fittingHeight), maxContentHeight)))
+
+        let docView = FlippedDocumentView()
+        docView.translatesAutoresizingMaskIntoConstraints = false
+        docView.addSubview(newView)
+        scrollView.documentView = docView
+        NSLayoutConstraint.activate([
+            newView.topAnchor.constraint(equalTo: docView.topAnchor),
+            newView.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
+            newView.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
+            newView.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
+            docView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            docView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
+        ])
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
 
         let oldFrame = window.frame
         var newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: newSize))
         newFrame.origin.x = oldFrame.origin.x
         newFrame.origin.y = oldFrame.maxY - newFrame.height
 
-        window.contentView = newView
-        newView.translatesAutoresizingMaskIntoConstraints = true
         window.setFrame(newFrame, display: true, animate: animate)
     }
 

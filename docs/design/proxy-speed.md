@@ -4,10 +4,9 @@
 
 现有 NetSpeedBar 通过读取系统网卡字节数(`NET_RT_IFLIST2`)显示**整机网速**。本组件新增一个维度:通过 Clash / mihomo 的 RESTful 控制器 API,显示**流经代理的实时流量**(上/下行速度),并在下拉菜单里展示活跃连接数、累计流量、内核内存占用等详情。
 
-本机环境已确认:
-- 前端:**Clash Verge**(`clash-verge-rev`),内核 **mihomo v1.19.25**
-- 控制器暴露方式:**Unix Socket** `/tmp/verge/verge-mihomo.sock`(配置中 `external-controller: ''`,TCP 未开)
-- `secret` 占位为 `set-your-secret`,socket 访问无需鉴权
+典型兼容环境示例:
+- 前端:**Clash Verge Rev**(`clash-verge-rev`)、**Mihomo Party** 等,内核 **mihomo**(如 v1.19.x)
+- 控制器暴露方式:**Unix Socket** `/tmp/verge/verge-mihomo.sock`(默认无鉴权)或 **TCP HTTP** `http://127.0.0.1:9090`(可选 Bearer `secret`)
 
 作为 `network` / `cpu` / `power` 之外的**第四个独立组件** `proxy`,可排序、可单独显示为独立菜单栏项。
 
@@ -177,11 +176,11 @@ accessor 与 `restoreProxyDefaults()` 仿照现有 power 部分;`migrateOldKeys(
 3. `Settings.swift`:加字段。
 4. `StatusBarController.swift`:接入采样、渲染、菜单、生命周期。
 5. `ProxyFormatter.swift` + `ProxySettingsView.swift` + 设置窗口标签页。
-6. 联调:socket 模式在本机测试;TCP 模式让用户开 external-controller 后测试。
+6. 联调:分别验证 Unix Socket 模式与启用 `external-controller` 后的 TCP 模式。
 7. 打包 `.app` 安装验证(同 power 组件流程)。
 
 ## 9. 待确认/风险
 
 - **Unix Socket 的 Swift 实现**:URLSession 不原生支持 unix socket,需手写 BSD socket + 极简 HTTP/1.1 客户端读 SSE。这是本组件唯一的技术难点,需在步骤 1 做一个最小验证(能读到 /traffic 的行即可)。
-- **SSE chunked 解析**:mihomo 的 /traffic 是按行推送的 JSON,不是标准 `data:` 前缀的 SSE,直接按 `\n` 切行解析即可(已从本机抓包确认格式)。
+- **SSE chunked 解析**:mihomo 的 /traffic 是按行推送的 JSON,不是标准 `data:` 前缀的 SSE,直接按 `\n` 切行解析即可。
 - 若未来 mihomo 改协议字段名,需容错(用可选解析,缺字段不崩)。

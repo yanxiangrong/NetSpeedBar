@@ -12,6 +12,7 @@ final class NowPlayingMarqueeView: NSView {
     private let dimLayer = CALayer()
     private let litLayer = CALayer()
     private let litMaskLayer = CALayer()
+    private let litShapeMaskLayer = CAShapeLayer()
 
     private var cachedConfigKey: String = ""
     private var currentMetrics: ComponentRenderer.NowPlayingTitleMetrics?
@@ -28,6 +29,7 @@ final class NowPlayingMarqueeView: NSView {
         litLayer.anchorPoint = .zero
         litMaskLayer.anchorPoint = .zero
         litMaskLayer.backgroundColor = NSColor.black.cgColor
+        litShapeMaskLayer.fillColor = NSColor.black.cgColor
         litLayer.mask = litMaskLayer
         litLayer.isHidden = true
 
@@ -65,24 +67,57 @@ final class NowPlayingMarqueeView: NSView {
             rebuildBitmaps(metrics: metrics)
         }
 
-        let offset = Self.computeScrollOffset(metrics: metrics, isKaraoke: isKaraoke, karaokeProgress: metrics.karaokeProgress)
-        updateMotion(offset: offset, karaokeProgress: isKaraoke ? metrics.karaokeProgress : nil)
+        let offset = Self.computeScrollOffset(
+            metrics: metrics,
+            isKaraoke: isKaraoke,
+            karaokeProgress: metrics.karaokeProgress,
+            wordProgresses: metrics.wordProgresses
+        )
+        updateMotion(
+            offset: offset,
+            karaokeProgress: isKaraoke ? metrics.karaokeProgress : nil,
+            wordProgresses: isKaraoke ? metrics.wordProgresses : nil
+        )
     }
 
-    /// 每帧高频更新：仅修改 layer 位置与遮罩宽度，零 CPU 光栅化。
-    func updateMotion(offset: CGFloat, karaokeProgress: Double?) {
+    /// 每帧高频更新：仅修改 layer 位置与遮罩（连续单段走 frame，多段非连续走 CAShapeLayer），零 CPU 光栅化。
+    func updateMotion(offset: CGFloat, karaokeProgress: Double?, wordProgresses: [Double]? = nil) {
         guard let metrics = currentMetrics else { return }
         let drawX = metrics.titleScroll ? -offset : metrics.titleLocalX
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         dimLayer.position = CGPoint(x: drawX, y: 0)
-        if lastKaraoke, let p = karaokeProgress {
-            let clamped = min(max(p, 0), 1)
-            let litW = metrics.visualTitleW * CGFloat(clamped)
-            litLayer.isHidden = litW <= 0.5
-            litLayer.position = CGPoint(x: drawX, y: 0)
-            litMaskLayer.frame = CGRect(x: 0, y: 0, width: litW, height: metrics.titleClipH)
+        if lastKaraoke {
+            if let spans = metrics.wordSpans, let progresses = wordProgresses, !spans.isEmpty {
+                let wh = ComponentRenderer.computeWordHighlight(spans: spans, progresses: progresses, maxX: metrics.visualTitleW)
+                if wh.ranges.isEmpty || wh.frontierX <= 0.5 {
+                    litLayer.isHidden = true
+                } else if wh.isContiguousFromZero {
+                    if litLayer.mask !== litMaskLayer { litLayer.mask = litMaskLayer }
+                    litLayer.isHidden = false
+                    litLayer.position = CGPoint(x: drawX, y: 0)
+                    litMaskLayer.frame = CGRect(x: 0, y: 0, width: wh.frontierX, height: metrics.titleClipH)
+                } else {
+                    if litLayer.mask !== litShapeMaskLayer { litLayer.mask = litShapeMaskLayer }
+                    let path = CGMutablePath()
+                    for seg in wh.ranges where seg.end - seg.start > 0.05 {
+                        path.addRect(CGRect(x: seg.start, y: 0, width: seg.end - seg.start, height: metrics.titleClipH))
+                    }
+                    litShapeMaskLayer.path = path
+                    litLayer.isHidden = false
+                    litLayer.position = CGPoint(x: drawX, y: 0)
+                }
+            } else if let p = karaokeProgress {
+                if litLayer.mask !== litMaskLayer { litLayer.mask = litMaskLayer }
+                let clamped = min(max(p, 0), 1)
+                let litW = metrics.visualTitleW * CGFloat(clamped)
+                litLayer.isHidden = litW <= 0.5
+                litLayer.position = CGPoint(x: drawX, y: 0)
+                litMaskLayer.frame = CGRect(x: 0, y: 0, width: litW, height: metrics.titleClipH)
+            } else {
+                litLayer.isHidden = true
+            }
         } else {
             litLayer.isHidden = true
         }
@@ -94,15 +129,28 @@ final class NowPlayingMarqueeView: NSView {
         metrics: ComponentRenderer.NowPlayingTitleMetrics,
         isKaraoke: Bool,
         karaokeProgress: Double?,
+        wordProgresses: [Double]? = nil,
         now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     ) -> CGFloat {
         guard metrics.titleScroll else { return 0 }
         if metrics.freezeScroll { return 0 }
-        if isKaraoke, let p = karaokeProgress {
-            // 匀速滚动：on-screen 擦除前沿严格等于 textRegionW * p，句中无突启突停拐点
-            let clamped = CGFloat(min(max(p, 0), 1))
-            let maxOffset = max(0, metrics.visualTitleW - metrics.textRegionW)
-            return maxOffset * clamped
+        if isKaraoke {
+            if let spans = metrics.wordSpans, let progresses = wordProgresses, !spans.isEmpty {
+                let wh = ComponentRenderer.computeWordHighlight(spans: spans, progresses: progresses, maxX: metrics.visualTitleW)
+                return ComponentRenderer.computeKaraokeScrollOffset(
+                    focusX: wh.frontierX,
+                    visualTitleW: metrics.visualTitleW,
+                    textRegionW: metrics.textRegionW
+                )
+            }
+            if let p = karaokeProgress {
+                let clamped = CGFloat(min(max(p, 0), 1))
+                return ComponentRenderer.computeKaraokeScrollOffset(
+                    focusX: metrics.visualTitleW * clamped,
+                    visualTitleW: metrics.visualTitleW,
+                    textRegionW: metrics.textRegionW
+                )
+            }
         }
         let gap: CGFloat = 24
         let cycle = metrics.naturalTitleW + gap

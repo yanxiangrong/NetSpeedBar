@@ -678,10 +678,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private func handleLyricsCommand(_ command: LyricsWebSocketServer.IncomingCommand) {
         guard Settings.shared.showNowPlaying, Settings.shared.nowPlayingLyricsEnabled else { return }
         switch command {
-        case .setLyric(let text, let title, let progress, let elapsed, let duration):
-            lyricsStore.setSingleLine(text, title: title, progress: progress, elapsed: elapsed, duration: duration)
-        case .setLRC(let lines, let offsetMs, let title):
-            lyricsStore.setLRC(lines, offsetMs: offsetMs, title: title)
+        case .setTimeline(let timeline):
+            lyricsStore.setTimeline(timeline, currentSample: latestNowPlayingSample)
         case .clear:
             lyricsStore.clear()
         }
@@ -705,7 +703,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         nextLyricWork = nil
         guard Settings.shared.showNowPlaying,
               Settings.shared.nowPlayingLyricsEnabled,
-              let delay = lyricsStore.delayUntilNextLRCLine(for: latestNowPlayingSample) else {
+              let delay = lyricsStore.delayUntilNextLine(for: latestNowPlayingSample) else {
             return
         }
         let work = DispatchWorkItem { [weak self] in
@@ -1158,19 +1156,26 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         let settings = Settings.shared
         let activeLyric: ActiveLyric? = settings.nowPlayingLyricsEnabled
-            ? lyricsStore.resolveAndCommitLyricState(for: sample)
+            ? lyricsStore.activeLyricState(for: sample)
             : nil
         let isKaraoke = settings.nowPlayingLyricsEnabled && settings.nowPlayingLyricsKaraoke && activeLyric?.text != nil
         let expectedText = ComponentRenderer.resolvedNowPlayingText(sample: sample, lyric: activeLyric?.text)
+        let wordCount = activeLyric?.words?.count ?? 0
+        let cachedWordCount = lastNowPlayingMetrics?.wordSpans?.count ?? 0
 
-        if let m = lastNowPlayingMetrics, expectedText == lastNowPlayingRenderedKey, isKaraoke == lastNowPlayingIsKaraoke {
+        if let m = lastNowPlayingMetrics,
+           expectedText == lastNowPlayingRenderedKey,
+           isKaraoke == lastNowPlayingIsKaraoke,
+           wordCount == cachedWordCount {
             let progress: Double? = isKaraoke ? activeLyric?.progress : nil
+            let wordProgresses: [Double]? = isKaraoke ? activeLyric?.words?.map(\.progress) : nil
             let offset = NowPlayingMarqueeView.computeScrollOffset(
                 metrics: m,
                 isKaraoke: isKaraoke,
-                karaokeProgress: progress
+                karaokeProgress: progress,
+                wordProgresses: wordProgresses
             )
-            nowPlayingMarqueeView.updateMotion(offset: offset, karaokeProgress: progress)
+            nowPlayingMarqueeView.updateMotion(offset: offset, karaokeProgress: progress, wordProgresses: wordProgresses)
         } else {
             // 歌词切换或模式变化：仅重光栅化文字 CALayer，仍不重绘整张 button.image
             let menuBarHeight = NSStatusBar.system.thickness
@@ -1321,7 +1326,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         guard Settings.shared.nowPlayingLyricsEnabled else {
             return ComponentRenderer.NowPlayingContext(sample: latestNowPlayingSample, omitTitle: omitTitle, omitProgress: omitProgress)
         }
-        let active = lyricsStore.resolveAndCommitLyricState(for: latestNowPlayingSample)
+        let active = lyricsStore.activeLyricState(for: latestNowPlayingSample)
         let scrollStart: CFAbsoluteTime?
         if let sample = latestNowPlayingSample, sample.isPlaying {
             let displayed = ComponentRenderer.resolvedNowPlayingText(sample: sample, lyric: active?.text)
@@ -1329,11 +1334,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         } else {
             scrollStart = nil
         }
-        let progress: Double? = Settings.shared.nowPlayingLyricsKaraoke ? active?.progress : nil
+        let karaokeOn = Settings.shared.nowPlayingLyricsKaraoke
+        let progress: Double? = karaokeOn ? active?.progress : nil
+        let words: [ActiveWordProgress]? = karaokeOn ? active?.words : nil
         return ComponentRenderer.NowPlayingContext(
             sample: latestNowPlayingSample,
             lyric: active?.text,
             lyricProgress: progress,
+            lyricWords: words,
             scrollStartTime: scrollStart,
             omitTitle: omitTitle,
             omitProgress: omitProgress
