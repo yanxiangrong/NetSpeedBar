@@ -10,6 +10,24 @@
 
 轻量级 macOS 原生菜单栏监控与效率工具，基于 Swift 与 AppKit 开发，零第三方 Swift 依赖，低开销，支持模块化组合与实时预览。
 
+![NetSpeedBar 菜单栏预览](docs/images/menubar-preview.png)
+
+## 界面预览
+
+### 组件总览
+
+![组件总览](docs/images/components-showcase.png)
+
+### 设置窗口
+
+| 通用设置（深色模式） | 音频可视化（深色模式） |
+| :---: | :---: |
+| ![通用设置](docs/images/settings-general.png) | ![音频可视化设置](docs/images/settings-audio-visualizer.png) |
+
+| 电池与功率（深色模式） | 网速监控（浅色模式） |
+| :---: | :---: |
+| ![电池与功率设置](docs/images/settings-power.png) | ![网速设置浅色模式](docs/images/settings-network-light.png) |
+
 ## 功能特性
 
 NetSpeedBar 内置 **10 个可独立开关、自由拖拽排序的菜单栏组件**，支持 **合并为单个状态栏项** 或 **拆分为独立状态栏项**：

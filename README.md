@@ -10,6 +10,24 @@
 
 A lightweight, native macOS menu bar monitor and utility written in Swift and AppKit — zero third-party Swift dependencies, low overhead, and modular menu bar widgets with live previews.
 
+![NetSpeedBar Menu Bar Preview](docs/images/menubar-preview.png)
+
+## Screenshots
+
+### Component Gallery
+
+![Component Gallery](docs/images/components-showcase.png)
+
+### Settings Window
+
+| General (Dark Mode) | Audio Visualizer (Dark Mode) |
+| :---: | :---: |
+| ![General Settings](docs/images/settings-general.png) | ![Audio Visualizer Settings](docs/images/settings-audio-visualizer.png) |
+
+| Battery & Power (Dark Mode) | Network Speed (Light Mode) |
+| :---: | :---: |
+| ![Battery Settings](docs/images/settings-power.png) | ![Network Settings Light](docs/images/settings-network-light.png) |
+
 ## Features
 
 NetSpeedBar provides **10 customizable menu bar components** that can be displayed **combined in one item** or **separated into individual menu bar items** with drag-to-reorder positioning:
